@@ -10,6 +10,17 @@
 
   const HOT = 0.85;   // nearest other SKU at least this similar = confusable
   const WARM = 0.75;
+  const REASON_LABELS = {
+    missing_products: "Missing products",
+    extra_detections: "False detections",
+    bad_boxes: "Boxes poorly fitted",
+    wrong_counts: "Wrong facing counts",
+    wrong_sku: "Wrong SKU match",
+    should_be_unknown: "Should be unknown",
+    should_be_recognized: "Should be recognized",
+    not_a_product: "Not a product",
+    other: "Other",
+  };
 
   const FLAG_INFO = {
     single: ["bad", "1 image"],
@@ -33,6 +44,9 @@
     sortDir: 1,
     expanded: new Set(),
     minGood: 3,
+    reports: null,
+    reportKind: "all",
+    reportReason: "all",
   };
 
   async function getJSON(url) {
@@ -343,6 +357,144 @@
       (groups || `<p class="q-empty">No duplicate files found.</p>`) + orphan + tiny;
   }
 
+  // ------------------------------------------------------------ reports
+  function reasonLabel(id) {
+    return REASON_LABELS[id] || id || "Unknown";
+  }
+
+  function fmtWhen(iso) {
+    if (!iso) return "";
+    return iso.replace("T", " ").replace("+00:00", " UTC").replace("Z", " UTC");
+  }
+
+  function predictedLine(r) {
+    const p = r.predicted || {};
+    if (r.kind !== "crop") {
+      const s = r.summary || {};
+      if (s.total_detections == null) return "";
+      return `${s.total_detections} detections \u00b7 ${s.recognized ?? 0} recognized \u00b7 ${s.unknown ?? 0} unknown`;
+    }
+    const sku = p.sku_id
+      ? p.status === "recognized"
+        ? `${p.sku_id} \u00b7 ${p.packaging || "?"}`
+        : `unknown \u00b7 best ${p.sku_id}`
+      : (p.status || "unknown");
+    const sim = p.similarity != null ? ` \u00b7 sim ${Number(p.similarity).toFixed(2)}` : "";
+    const expected = r.expected_sku
+      ? `<div class="report-line">Expected: <b>${esc(r.expected_sku)}</b>${r.expected_packaging ? " \u00b7 " + esc(r.expected_packaging) : ""}</div>`
+      : "";
+    return `Model: <b>${esc(sku)}</b>${esc(sim)}${expected}`;
+  }
+
+  function visibleReports() {
+    const items = state.reports?.reports || [];
+    return items.filter((r) => {
+      if (state.reportKind !== "all" && r.kind !== state.reportKind) return false;
+      if (state.reportReason !== "all" && r.reason !== state.reportReason) return false;
+      return true;
+    });
+  }
+
+  function renderReportFilters() {
+    const counts = state.reports?.counts || { total: 0, shelf: 0, crop: 0, by_reason: {} };
+    const kinds = [
+      ["all", `All (${counts.total})`],
+      ["shelf", `Shelf photos (${counts.shelf})`],
+      ["crop", `Crops (${counts.crop})`],
+    ];
+    $("report-kind-chips").innerHTML = kinds
+      .map(
+        ([id, label]) =>
+          `<button class="chip ${id === state.reportKind ? "chip-active" : ""}" data-kind="${id}" type="button">${label}</button>`
+      )
+      .join("");
+
+    const reasons = Object.keys(counts.by_reason || {}).sort();
+    const sel = $("report-reason-filter");
+    const current = state.reportReason;
+    sel.innerHTML =
+      `<option value="all">All reasons</option>` +
+      reasons
+        .map(
+          (id) =>
+            `<option value="${esc(id)}"${id === current ? " selected" : ""}>${esc(reasonLabel(id))} (${counts.by_reason[id]})</option>`
+        )
+        .join("");
+  }
+
+  function renderReports() {
+    const counts = state.reports?.counts || { total: 0 };
+    $("report-count").textContent = String(counts.total || 0);
+    renderReportFilters();
+    const items = visibleReports();
+    if (!counts.total) {
+      $("reports-list").innerHTML =
+        `<p class="report-empty">No reports yet. On a shelf result, use <b>Report this photo</b> or <b>Report crop</b>.</p>`;
+      return;
+    }
+    if (!items.length) {
+      $("reports-list").innerHTML = `<p class="report-empty">No reports match these filters.</p>`;
+      return;
+    }
+    $("reports-list").innerHTML = items
+      .map((r) => {
+        const shelf = r.shelf_url
+          ? `<a href="${esc(r.shelf_url)}" target="_blank" rel="noopener" title="Shelf photo"><img loading="lazy" src="${esc(r.shelf_url)}" alt=""></a>`
+          : `<div></div>`;
+        const crop = r.crop_url
+          ? `<a href="${esc(r.crop_url)}" target="_blank" rel="noopener" title="Reported crop"><img loading="lazy" src="${esc(r.crop_url)}" alt=""></a>`
+          : r.kind === "shelf" && r.annotated_url
+            ? `<a href="${esc(r.annotated_url)}" target="_blank" rel="noopener" title="Annotated shelf"><img loading="lazy" src="${esc(r.annotated_url)}" alt=""></a>`
+            : `<div></div>`;
+        return `<div class="report-card" data-id="${esc(r.id)}">
+          ${shelf}${crop}
+          <div class="report-meta">
+            <div class="report-title">
+              <span class="flag ${r.kind === "crop" ? "warn" : "info"}">${r.kind === "crop" ? "Crop" : "Shelf"}</span>
+              ${esc(r.reason_label || reasonLabel(r.reason))}
+            </div>
+            <div class="report-line">${predictedLine(r)}</div>
+            ${r.note ? `<div class="report-note">${esc(r.note)}</div>` : ""}
+            <div class="report-when">${esc(fmtWhen(r.created_at))}${r.source_filename ? " \u00b7 " + esc(r.source_filename) : ""}</div>
+          </div>
+          <div class="report-actions">
+            <button type="button" class="btn btn-danger btn-sm report-delete">Delete</button>
+          </div>
+        </div>`;
+      })
+      .join("");
+  }
+
+  async function loadReports() {
+    const status = $("reports-status");
+    try {
+      state.reports = await getJSON("/api/reports");
+      status.classList.add("hidden");
+      renderReports();
+    } catch (err) {
+      status.className = "dash-status error";
+      status.textContent = `Could not load reports: ${err.message}`;
+      status.classList.remove("hidden");
+    }
+  }
+
+  async function deleteReport(id) {
+    if (!window.confirm("Delete this report and its saved photos?")) return;
+    try {
+      const res = await fetch(`/api/reports/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!res.ok) {
+        let detail = res.statusText;
+        try { detail = (await res.json()).detail || detail; } catch (_) {}
+        throw new Error(detail);
+      }
+      await loadReports();
+    } catch (err) {
+      $("reports-status").className = "dash-status error";
+      $("reports-status").textContent = `Could not delete: ${err.message}`;
+      $("reports-status").classList.remove("hidden");
+    }
+  }
+
   // ------------------------------------------------------------ load + wire
   async function load() {
     const status = $("status");
@@ -360,6 +512,7 @@
       renderChips();
       renderTable();
       renderQuality(o);
+      await loadReports();
     } catch (err) {
       status.className = "dash-status error";
       status.textContent = `Could not load the dashboard: ${err.message}`;
@@ -389,6 +542,23 @@
     else { state.sortKey = th.dataset.sort; state.sortDir = th.dataset.sort === "sku_id" || th.dataset.sort === "packaging_type" ? 1 : -1; }
     renderTable();
   });
+  $("report-kind-chips").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-kind]");
+    if (!b) return;
+    state.reportKind = b.dataset.kind;
+    renderReports();
+  });
+  $("report-reason-filter").addEventListener("change", (e) => {
+    state.reportReason = e.target.value;
+    renderReports();
+  });
+  $("reports-list").addEventListener("click", (e) => {
+    const btn = e.target.closest(".report-delete");
+    if (!btn) return;
+    const card = btn.closest(".report-card");
+    if (card) deleteReport(card.dataset.id);
+  });
+
   $("sku-body").addEventListener("click", (e) => {
     if (e.target.closest("a")) return;
     const tr = e.target.closest("tr.row");

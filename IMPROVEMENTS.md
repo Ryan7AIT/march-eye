@@ -232,8 +232,8 @@ What to do, in order:
 
 **Decision rule (no training)**
 
-- [ ] Prototype scoring in `rank_skus_from_hits` (for SKUs with many varied images, 2-3 k-means sub-prototypes).
-- [ ] Threshold ~0.85, margin ~0.02 as a starting point; re-sweep after cleaning eval. Use the same defaults in `recognize.py`, `test_similarity.py`, `pipeline.py`.
+- [x] Prototype scoring in `rank_skus_from_hits` (for SKUs with many varied images, 2-3 k-means sub-prototypes).
+- [x] Threshold ~0.85, margin ~0.02 as a starting point; re-sweep after cleaning eval. Use the same defaults in `recognize.py`, `test_similarity.py`, `pipeline.py`. (`DEFAULT_THRESHOLD` / `DEFAULT_MARGIN` in `recognize.py`.)
 - [ ] Family-aware `unknown_variant` status.
 - [ ] Negatives-pool score normalization.
 

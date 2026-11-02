@@ -59,7 +59,10 @@
       <div class="stats-row" id="stats-row"></div>
 
       <div class="card">
-        <h2 class="card-title">Annotated shelf</h2>
+        <div class="card-title-row">
+          <h2 class="card-title">Annotated shelf</h2>
+          <button type="button" id="report-shelf-btn" class="btn btn-ghost btn-sm">Report this photo</button>
+        </div>
         <p class="card-sub">
           <span class="legend legend-green"></span> recognized SKU
           <span class="legend legend-orange"></span> unknown product
@@ -69,6 +72,7 @@
           <img id="annotated-img" class="annotated-img" alt="Annotated shelf photo" />
           <canvas id="box-canvas" class="box-canvas"></canvas>
         </a>
+        <p id="report-shelf-status" class="report-status hidden"></p>
       </div>
 
       <div class="card review-card">
@@ -114,6 +118,32 @@
     <div class="lightbox-content">
       <img id="lightbox-img" class="lightbox-img" alt="" />
       <div id="lightbox-caption" class="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <div id="report-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="report-modal-title">
+    <div class="modal-card">
+      <h3 id="report-modal-title">Report a mistake</h3>
+      <p id="report-modal-sub" class="card-sub"></p>
+      <div id="report-crop-preview" class="report-preview hidden">
+        <img id="report-crop-img" alt="" />
+        <div id="report-crop-meta"></div>
+      </div>
+      <p class="report-label">What went wrong?</p>
+      <div id="report-reasons" class="report-reasons"></div>
+      <label id="report-expected-wrap" class="report-field hidden">
+        <span>Correct SKU (optional)</span>
+        <input id="report-expected-sku" type="text" spellcheck="false" placeholder="e.g. ramy_125l_orange" />
+      </label>
+      <label class="report-field">
+        <span>Note (optional, required for Other)</span>
+        <textarea id="report-note" rows="3" maxlength="2000" placeholder="Anything that will help when you review this later"></textarea>
+      </label>
+      <p id="report-modal-error" class="error hidden"></p>
+      <div class="modal-actions">
+        <button type="button" id="report-cancel" class="btn btn-ghost">Cancel</button>
+        <button type="button" id="report-submit" class="btn btn-primary">Submit report</button>
+      </div>
     </div>
   </div>
 

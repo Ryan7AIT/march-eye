@@ -32,7 +32,10 @@ from embed_gallery import (
 )
 from recognize import (
     DEFAULT_K_SEARCH,
+    DEFAULT_MARGIN,
+    DEFAULT_THRESHOLD,
     build_packaging_indices,
+    build_sku_prototypes,
     decide_match,
     gallery_matches,
     gallery_vectors,
@@ -65,11 +68,11 @@ def parse_args() -> argparse.Namespace:
         default=8,
         help="Batch size when re-embedding the gallery for a model that did not build the index",
     )
-    parser.add_argument("--threshold", type=float, default=0.28)
+    parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
     parser.add_argument(
         "--margin",
         type=float,
-        default=0.05,
+        default=DEFAULT_MARGIN,
         help="Min inter-SKU gap (best_sku - second_best_sku)",
     )
     parser.add_argument(
@@ -251,7 +254,8 @@ def run_embedder(
     else:
         hits = search_index_hits(query, index, None, args.k_search)
         search_scope = "all"
-    sku_ranks = rank_skus_from_hits(hits, entries)
+    prototypes = build_sku_prototypes(vectors, entries)
+    sku_ranks = rank_skus_from_hits(hits, entries, query, prototypes)
     search_ms = (time.perf_counter() - t0) * 1000
 
     decision = decide_match(sku_ranks, args.threshold, args.margin)

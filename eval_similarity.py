@@ -55,6 +55,7 @@ from embed_gallery import (
 )
 from pipeline import PipelineConfig
 from recognize import (
+    build_sku_prototypes,
     decide_match,
     embed_paths,
     load_gallery,
@@ -310,10 +311,15 @@ def evaluate_eval_set(
     if mean is not None:
         queries = normalize(queries - mean)
 
+    gallery_vecs = (
+        index.reconstruct_n(0, index.ntotal) if index.ntotal else np.zeros((0, index.d), np.float32)
+    )
+    prototypes = build_sku_prototypes(gallery_vecs, entries)
+
     rows: list[dict] = []
     for path, truth, vector in zip(paths, truths, queries):
         hits = search_index_hits(vector, index, None, args.k_search)
-        ranks = rank_skus_from_hits(hits, entries)
+        ranks = rank_skus_from_hits(hits, entries, vector, prototypes)
         decision = decide_match(ranks, args.threshold, args.margin)
         kind = "known" if truth is not None else "unknown"
         rows.append(make_row(path.as_posix(), kind, truth, decision))
@@ -331,11 +337,23 @@ def evaluate_self_test(
     for p in products:
         product_sizes[p] = product_sizes.get(p, 0) + 1
 
-    def decide(i: int, allowed: np.ndarray) -> dict:
+    base_prototypes = build_sku_prototypes(vectors, entries)
+
+    def decide(i: int, allowed: np.ndarray, leave_out_self: bool) -> dict:
         ids = np.flatnonzero(allowed)
         order = ids[np.argsort(-sims[i, ids])][: args.k_search]
         hits = [(int(j), float(sims[i, j])) for j in order]
-        ranks = rank_skus_from_hits(hits, entries)
+        prototypes = base_prototypes
+        if leave_out_self:
+            # Rebuild only this product's prototypes without the query image,
+            # or the query would match a prototype that contains itself.
+            product = products[i]
+            same = [j for j, p in enumerate(products) if p == product and j != i]
+            prototypes = dict(base_prototypes)
+            prototypes.update(
+                build_sku_prototypes(vectors[same], [entries[j] for j in same])
+            )
+        ranks = rank_skus_from_hits(hits, entries, vectors[i], prototypes)
         return decide_match(ranks, args.threshold, args.margin)
 
     rows: list[dict] = []
@@ -344,9 +362,13 @@ def evaluate_self_test(
         product = products[i]
         if product_sizes[product] > 1:
             allowed = all_ids != i
-            rows.append(make_row(entry["image_path"], "known", product, decide(i, allowed)))
+            rows.append(
+                make_row(entry["image_path"], "known", product, decide(i, allowed, True))
+            )
         allowed = np.array([p != product for p in products])
-        rows.append(make_row(entry["image_path"], "unknown", None, decide(i, allowed)))
+        rows.append(
+            make_row(entry["image_path"], "unknown", None, decide(i, allowed, False))
+        )
 
     singles = sum(1 for n in product_sizes.values() if n == 1)
     if singles:

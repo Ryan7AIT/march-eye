@@ -29,6 +29,8 @@ Desktop.ini
 .cache/
 hf_cache/
 
+curl -s http://127.0.0.1:8019/api/catalog/skus | head
+
 # Local experiment dumps (not needed to run the app)
 dataset.zip
 gallery_pretrained/

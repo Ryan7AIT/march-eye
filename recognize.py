@@ -10,14 +10,15 @@ by a `_(bottle|can|carton)_{conf}` filename suffix when you have one.
 
 Decision rule (inter-product margin):
   1. Retrieve top-k gallery *images*.
-  2. Keep the best score per (sku_id, packaging_type).
+  2. Score each (sku_id, packaging_type) by its best cosine against per-SKU
+     prototypes (mean, or 2-3 k-means centers for SKUs with many images).
   3. Recognize only if best_score >= --threshold AND
      (best - second_best) >= --margin.
      Margin is skipped when only one distinct product appears in the candidates.
 
 Example:
     python recognize.py
-    python recognize.py --input tmp/crops --gallery gallery --threshold 0.28 --margin 0.05
+    python recognize.py --input tmp/crops --gallery gallery --threshold 0.85 --margin 0.02
 """
 
 from __future__ import annotations
@@ -53,11 +54,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--input", type=Path, default=Path("tmp/crops"), help="Folder of crop images")
     parser.add_argument("--gallery", type=Path, default=Path("gallery"), help="Dir with faiss.index + metadata.json")
     parser.add_argument("--out", type=Path, default=Path("tmp/recognize_results.json"), help="Output JSON path")
-    parser.add_argument("--threshold", type=float, default=0.28, help="Min top-1 cosine similarity")
+    parser.add_argument(
+        "--threshold", type=float, default=DEFAULT_THRESHOLD, help="Min top-1 cosine similarity"
+    )
     parser.add_argument(
         "--margin",
         type=float,
-        default=0.05,
+        default=DEFAULT_MARGIN,
         help="Min inter-product gap (best vs second sku+packaging); ignored with one product",
     )
     parser.add_argument(
@@ -214,17 +217,75 @@ def embed_paths(
 
 
 DEFAULT_K_SEARCH = 32
+# Starting point from IMPROVEMENTS.md; re-sweep after cleaning data/eval.
+DEFAULT_THRESHOLD = 0.85
+DEFAULT_MARGIN = 0.02
+
+# Prototype layout per SKU: <2 images -> that image, 2..5 -> mean,
+# 6..9 -> 2 k-means centers, >=10 -> 3 centers.
+KMEANS_MIN_IMAGES = 6
+KMEANS_THREE_MIN_IMAGES = 10
+
+
+def l2_normalize(vec: np.ndarray) -> np.ndarray:
+    """L2-normalize a vector or each row of a matrix (same clamp as the embedder)."""
+    arr = np.asarray(vec, dtype=np.float32)
+    norm = np.linalg.norm(arr, axis=-1, keepdims=True)
+    return arr / np.maximum(norm, 1e-12)
+
+
+def _sku_prototype_matrix(vectors: np.ndarray) -> np.ndarray:
+    """Return (k, d) normalized prototypes for one SKU's gallery vectors."""
+    n = len(vectors)
+    mean = l2_normalize(vectors.mean(axis=0, keepdims=True))
+    if n < KMEANS_MIN_IMAGES:
+        return mean
+    k = 3 if n >= KMEANS_THREE_MIN_IMAGES else 2
+    try:
+        from scipy.cluster.vq import kmeans2
+
+        centers, labels = kmeans2(
+            vectors.astype(np.float64), k, minit="++", seed=0, missing="raise"
+        )
+    except Exception:  # empty cluster or numerical failure -> plain mean
+        return mean
+    if len(np.unique(labels)) < k or not np.isfinite(centers).all():
+        return mean
+    return l2_normalize(centers.astype(np.float32))
+
+
+def build_sku_prototypes(
+    vectors: np.ndarray,
+    entries: list[dict],
+    exclude: set[int] | None = None,
+) -> dict[tuple[str, str], np.ndarray]:
+    """Map (sku_id, packaging_type) -> (k, d) prototype matrix.
+
+    ``exclude`` drops gallery rows (leave-one-out self-tests).
+    """
+    groups: dict[tuple[str, str], list[int]] = {}
+    for i, entry in enumerate(entries):
+        if exclude and i in exclude:
+            continue
+        groups.setdefault((entry["sku_id"], entry["packaging_type"]), []).append(i)
+    vectors = np.asarray(vectors, dtype=np.float32)
+    return {key: _sku_prototype_matrix(vectors[ids]) for key, ids in groups.items()}
 
 
 def rank_skus_from_hits(
     hits: list[tuple[int, float]],
     entries: list[dict],
+    query: np.ndarray | None = None,
+    prototypes: dict[tuple[str, str], np.ndarray] | None = None,
 ) -> list[dict]:
     """Collapse image-level FAISS hits into one row per (sku_id, packaging).
 
     ``hits`` is a list of ``(global_entry_id, similarity)`` sorted by score desc.
-    Returns product rows sorted by similarity descending. The same sku_id in
-    two packaging folders stays two products.
+    Candidates come from the hits. With ``query`` and ``prototypes`` the score of
+    each product is the best cosine against its prototypes (mean / k-means
+    centers); otherwise it is the best single-image score. ``match_path`` is
+    always the best-matching gallery image. Rows are sorted by similarity
+    descending. The same sku_id in two packaging folders stays two products.
     """
     best: dict[tuple[str, str], dict] = {}
     for entry_id, score in hits:
@@ -241,6 +302,12 @@ def rank_skus_from_hits(
                 "entry_id": entry_id,
                 "similarity": float(score),
             }
+    if query is not None and prototypes:
+        q = np.asarray(query, dtype=np.float32).reshape(-1)
+        for key, row in best.items():
+            protos = prototypes.get(key)
+            if protos is not None and len(protos):
+                row["similarity"] = float((protos @ q).max())
     return sorted(best.values(), key=lambda r: r["similarity"], reverse=True)
 
 
@@ -336,6 +403,7 @@ def search_top_skus(
     entries: list[dict],
     packaging_aware: bool,
     k_search: int = DEFAULT_K_SEARCH,
+    prototypes: dict[tuple[str, str], np.ndarray] | None = None,
 ) -> list[dict]:
     """Return per-query inter-product ranked matches."""
     results: list[dict] = []
@@ -355,14 +423,14 @@ def search_top_skus(
                 continue
             index, global_ids = pack_indices[packaging]
             hits = search_index_hits(q, index, global_ids, k_search)
-            sku_ranks = rank_skus_from_hits(hits, entries)
+            sku_ranks = rank_skus_from_hits(hits, entries, q, prototypes)
             results.append(
                 {"packaging": packaging, "sku_ranks": sku_ranks, "reason": None}
             )
             continue
 
         hits = search_index_hits(q, full_index, None, k_search)
-        sku_ranks = rank_skus_from_hits(hits, entries)
+        sku_ranks = rank_skus_from_hits(hits, entries, q, prototypes)
         note = "packaging_unknown" if (packaging_aware and packaging is None) else None
         results.append(
             {"packaging": packaging, "sku_ranks": sku_ranks, "reason": note}
@@ -439,6 +507,7 @@ def main() -> None:
     index, entries = load_gallery(args.gallery)
     vectors_gallery = gallery_vectors(index)
     pack_indices = build_packaging_indices(vectors_gallery, entries)
+    prototypes = build_sku_prototypes(vectors_gallery, entries)
 
     logging.info("Queries: %d images from %s", len(query_paths), args.input)
     logging.info("Gallery: %d vectors from %s", index.ntotal, args.gallery)
@@ -471,6 +540,7 @@ def main() -> None:
         entries,
         args.packaging_aware,
         k_search=args.k_search,
+        prototypes=prototypes,
     )
 
     payload = {

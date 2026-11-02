@@ -28,6 +28,23 @@
 
     <section id="kpis" class="kpi-grid"></section>
 
+    <section class="card" id="reports-card">
+      <div class="card-title-row">
+        <h2 class="card-title">Mistake reports <span id="report-count" class="pill"></span></h2>
+      </div>
+      <p class="card-sub">
+        Shelf photos and crops flagged from the recognition UI. Use these to spot detector misses and embedding mix-ups.
+      </p>
+      <div class="table-controls" id="report-filters">
+        <div id="report-kind-chips" class="chips"></div>
+        <select id="report-reason-filter" class="select">
+          <option value="all">All reasons</option>
+        </select>
+      </div>
+      <p id="reports-status" class="dash-status hidden"></p>
+      <div id="reports-list" class="reports-list"></div>
+    </section>
+
     <section class="card">
       <h2 class="card-title">Readiness checks</h2>
       <p class="card-sub">Things that quietly hurt the model or make the eval numbers misleading.</p>

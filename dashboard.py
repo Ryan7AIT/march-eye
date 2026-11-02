@@ -14,7 +14,9 @@ Endpoints (all under /api/dashboard):
     GET /overview     counts, KPIs, data-quality findings, readiness checks
     GET /similarity   most similar SKU pairs from the gallery index
     GET /media/...    image files under data/
-"""
+
+Mistake reports from the recognition UI are served by reports.py
+(`/api/reports`) and shown on dashboard.html."""
 
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from catalog import router as catalog_router
+from reports import router as reports_router
 
 PACKAGING = ("bottle", "can", "carton")
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
@@ -653,6 +656,7 @@ def media(rel: str):
 app = FastAPI(title="Catalog data dashboard")
 app.include_router(router)
 app.include_router(catalog_router)
+app.include_router(reports_router)
 app.state.pipeline = None
 
 

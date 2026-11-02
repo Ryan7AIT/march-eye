@@ -24,6 +24,9 @@ from ultralytics import YOLO
 from embed_gallery import DinoV3Embedder, write_outputs
 from recognize import (
     DEFAULT_K_SEARCH,
+    DEFAULT_MARGIN,
+    DEFAULT_THRESHOLD,
+    build_sku_prototypes,
     decide_match,
     load_gallery,
     rank_skus_from_hits,
@@ -52,8 +55,8 @@ class PipelineConfig:
     iou: float = 0.5
     max_det: int = 700
     pad: float = 0.05
-    threshold: float = 0.70
-    margin: float = 0.0005  # inter-product gap: best vs second (sku_id, packaging)
+    threshold: float = DEFAULT_THRESHOLD
+    margin: float = DEFAULT_MARGIN  # inter-product gap: best vs second (sku_id, packaging)
     k_search: int = DEFAULT_K_SEARCH
     results_root: Path = Path("tmp/web")
     keep_last_results: int = 10
@@ -109,6 +112,9 @@ class ShelfPipeline:
                 ),
             )
 
+        self.prototypes: dict[tuple[str, str], np.ndarray] = {}
+        self._rebuild_prototypes()
+
         self._warmup()
 
     def _rebuild_sku_catalog(self) -> None:
@@ -160,6 +166,16 @@ class ShelfPipeline:
             }
             for i, rec in enumerate(records)
         ]
+        self._rebuild_prototypes()
+
+    def _rebuild_prototypes(self) -> None:
+        """Recompute per-SKU prototypes from the live index (call after any gallery change)."""
+        n_total = self.index.ntotal
+        if n_total == 0:
+            self.prototypes = {}
+            return
+        vectors = self.index.reconstruct_n(0, n_total)
+        self.prototypes = build_sku_prototypes(vectors, self.entries)
 
     def search_similar(self, image: Image.Image, k_search: int | None = None) -> dict:
         """Embed one photo and return SKU ranks plus matching gallery images."""
@@ -167,7 +183,7 @@ class ShelfPipeline:
             vector = self.embedder.embed_pils([image])[0]
             k = k_search or max(self.config.k_search, 48)
             hits = search_index_hits(vector, self.index, None, k)
-            sku_ranks = rank_skus_from_hits(hits, self.entries)
+            sku_ranks = rank_skus_from_hits(hits, self.entries, vector, self.prototypes)
             images = []
             for entry_id, score in hits:
                 entry = self.entries[entry_id]
@@ -213,7 +229,7 @@ class ShelfPipeline:
                 None,
                 min(self.index.ntotal, max(self.config.k_search, len(ids) + k * 8)),
             )
-            ranks = rank_skus_from_hits(hits, self.entries)
+            ranks = rank_skus_from_hits(hits, self.entries, proto, self.prototypes)
             out = []
             for row in ranks:
                 if row["sku_id"] == sku_id and row["packaging_type"] == packaging_type:
@@ -448,14 +464,15 @@ class ShelfPipeline:
     def _match(self, detections: list[dict], vectors: np.ndarray) -> None:
         """Full-gallery inter-product search; fills status/sku fields in place.
 
-        Retrieves top-k gallery *images*, keeps the best score per
-        (sku_id, packaging_type), then applies threshold + inter-product margin.
+        Retrieves top-k gallery *images* as candidates, scores each
+        (sku_id, packaging_type) against its prototypes (mean / k-means), then
+        applies threshold + inter-product margin.
         Packaging is copied from the matched gallery folder, not from YOLO.
         """
         cfg = self.config
         for det, vector in zip(detections, vectors):
             hits = search_index_hits(vector, self.index, None, cfg.k_search)
-            sku_ranks = rank_skus_from_hits(hits, self.entries)
+            sku_ranks = rank_skus_from_hits(hits, self.entries, vector, self.prototypes)
             decision = decide_match(sku_ranks, cfg.threshold, cfg.margin)
 
             det["sku_id"] = decision["sku_id"]

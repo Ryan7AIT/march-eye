@@ -1,12 +1,14 @@
 "use strict";
 
-// Same origin when served by uvicorn or nginx. Only point at local uvicorn
-// when a static preview (Live Server, etc.) is on another localhost port.
+// Call the API on the same host:port that served this page (VPS :8019, local
+// :8000, nginx :80, SSH tunnel, …). Only Live Server / Vite on localhost need
+// a hardcoded backend, because those are a different origin from uvicorn.
 const API_BASE = (() => {
   const { hostname, port } = window.location;
   const local = hostname === "localhost" || hostname === "127.0.0.1";
-  if (local && port && port !== "8019") {
-    return "http://127.0.0.1:8019";
+  const livePreview = new Set(["5500", "5501", "5173", "3000", "8080"]);
+  if (local && livePreview.has(port)) {
+    return "http://127.0.0.1:8000";
   }
   return "";
 })();
@@ -37,6 +39,26 @@ let catalogQuery = "";
 
 const PACKAGING_TYPES = ["bottle", "can", "carton"];
 const NEW_SKU_VALUE = "__new__";
+const SHELF_REASONS = [
+  ["missing_products", "Missing products"],
+  ["extra_detections", "False detections"],
+  ["bad_boxes", "Boxes poorly fitted"],
+  ["wrong_counts", "Wrong facing counts"],
+  ["other", "Other"],
+];
+const CROP_REASONS = [
+  ["wrong_sku", "Wrong SKU match"],
+  ["should_be_unknown", "Should be unknown"],
+  ["should_be_recognized", "Should be recognized"],
+  ["not_a_product", "Not a product"],
+  ["other", "Other"],
+];
+
+let lastSourceFilename = "";
+let reportedCropIds = new Set();
+let shelfReportCount = 0;
+let reportTarget = null;
+let reportReason = "";
 
 /* ---------------- upload handling ---------------- */
 
@@ -71,6 +93,7 @@ function setFile(file) {
     return;
   }
   selectedFile = file;
+  lastSourceFilename = file.name || "";
   hideError();
   previewImg.src = URL.createObjectURL(file);
   previewName.textContent = file.name;
@@ -81,6 +104,7 @@ function setFile(file) {
 
 clearBtn.addEventListener("click", () => {
   selectedFile = null;
+  lastSourceFilename = "";
   fileInput.value = "";
   previewRow.classList.add("hidden");
   resultsSection.classList.add("hidden");
@@ -133,6 +157,9 @@ function renderResults(data) {
   }));
   lastGallery = (data.gallery || []).map((g) => ({ ...g }));
   lastTimingsMs = data.timings_ms || null;
+  reportedCropIds = new Set();
+  shelfReportCount = 0;
+  showShelfReportStatus("");
   productFilter = null;
   cropFilter = "all";
   reviewTab = "crops";
@@ -487,6 +514,7 @@ function cropCardHtml(d) {
     saved ? "crop-saved" : "",
     d.saveError ? "crop-error" : "",
     d.skuMenuOpen ? "crop-picking" : "",
+    reportedCropIds.has(d.id) ? "crop-reported" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -514,6 +542,7 @@ function cropCardHtml(d) {
           <input class="crop-new-sku${isNew ? "" : " hidden"}" type="text" spellcheck="false"
                  placeholder="new_sku_folder" value="${escapeAttr(d.editNewSku || "")}" />
           ${dirty ? `<button type="button" class="crop-reset">Reset</button>` : ""}
+          <button type="button" class="crop-report">${reportedCropIds.has(d.id) ? "Reported \u2014 report again" : "Report crop"}</button>
           <p class="crop-save-msg${d.saveError ? "" : " hidden"}">${escapeHtml(d.saveError || "")}</p>
         </div>
       </div>
@@ -535,6 +564,14 @@ const lightboxImg = document.getElementById("lightbox-img");
 const lightboxCaption = document.getElementById("lightbox-caption");
 
 document.getElementById("crops-grid").addEventListener("click", (e) => {
+  const reportBtn = e.target.closest(".crop-report");
+  if (reportBtn) {
+    const card = reportBtn.closest(".crop-card");
+    const det = card ? detectionById(Number(card.dataset.detId)) : null;
+    if (det) openReportModal("crop", det);
+    return;
+  }
+
   const resetBtn = e.target.closest(".crop-reset");
   if (resetBtn) {
     const card = resetBtn.closest(".crop-card");
@@ -681,6 +718,10 @@ cropLightbox.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
+  if (!document.getElementById("report-modal").classList.contains("hidden")) {
+    closeReportModal();
+    return;
+  }
   if (!cropLightbox.classList.contains("hidden")) {
     closeLightbox();
     return;
@@ -912,6 +953,199 @@ document.getElementById("catalog-search").addEventListener("input", (e) => {
 
 document.getElementById("save-corrections").addEventListener("click", () => {
   saveDirtyCorrections();
+});
+
+/* ---------------- mistake reports ---------------- */
+
+const reportModal = document.getElementById("report-modal");
+const reportReasonsEl = document.getElementById("report-reasons");
+const reportNoteEl = document.getElementById("report-note");
+const reportExpectedWrap = document.getElementById("report-expected-wrap");
+const reportExpectedEl = document.getElementById("report-expected-sku");
+const reportModalError = document.getElementById("report-modal-error");
+const reportSubmitBtn = document.getElementById("report-submit");
+
+function originalPrediction(d) {
+  return {
+    status: d.origStatus || d.status || null,
+    sku_id: d.origSkuId || null,
+    packaging: d.origPackaging || null,
+    similarity: d.similarity ?? null,
+    margin: d.margin ?? null,
+    reason: d.reason || null,
+    det_conf: d.det_conf ?? null,
+    runner_up: d.runner_up || null,
+    box: d.box || null,
+  };
+}
+
+function originalSummary() {
+  const recognized = lastDetections.filter((d) => d.origStatus === "recognized").length;
+  return {
+    total_detections: lastDetections.length,
+    recognized,
+    unknown: lastDetections.length - recognized,
+  };
+}
+
+function showShelfReportStatus(msg) {
+  const el = document.getElementById("report-shelf-status");
+  if (!el) return;
+  if (!msg) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    return;
+  }
+  el.textContent = msg;
+  el.classList.remove("hidden");
+}
+
+function showReportModalError(msg) {
+  if (!msg) {
+    reportModalError.classList.add("hidden");
+    reportModalError.textContent = "";
+    return;
+  }
+  reportModalError.textContent = msg;
+  reportModalError.classList.remove("hidden");
+}
+
+function renderReportReasons(kind) {
+  const items = kind === "crop" ? CROP_REASONS : SHELF_REASONS;
+  reportReasonsEl.innerHTML = items
+    .map(
+      ([id, label]) =>
+        `<button type="button" class="chip${id === reportReason ? " chip-active" : ""}" data-reason="${id}">${escapeHtml(label)}</button>`
+    )
+    .join("");
+}
+
+function openReportModal(kind, det) {
+  if (!lastRequestId) {
+    showError("Analyze a photo before reporting.");
+    return;
+  }
+  reportTarget = { kind, det: det || null };
+  reportReason = kind === "crop" ? "wrong_sku" : "missing_products";
+  reportNoteEl.value = "";
+  reportExpectedEl.value = "";
+  showReportModalError("");
+  document.getElementById("report-modal-title").textContent =
+    kind === "crop" ? "Report this crop" : "Report this shelf photo";
+  document.getElementById("report-modal-sub").textContent =
+    kind === "crop"
+      ? "Use this when the embedding model matched the wrong SKU, or should have left it unknown."
+      : "Use this when the detector missed products, added extra boxes, or the overall result looks wrong.";
+  const preview = document.getElementById("report-crop-preview");
+  if (kind === "crop" && det) {
+    document.getElementById("report-crop-img").src = apiUrl(det.crop_url);
+    const pred = originalPrediction(det);
+    const sku = pred.sku_id
+      ? pred.status === "recognized"
+        ? `${pred.sku_id} \u00b7 ${pred.packaging || "?"}`
+        : `unknown \u00b7 best ${pred.sku_id}`
+      : "unknown";
+    const sim = pred.similarity != null ? ` \u00b7 sim ${pred.similarity.toFixed(2)}` : "";
+    document.getElementById("report-crop-meta").textContent = `Model: ${sku}${sim}`;
+    preview.classList.remove("hidden");
+    reportExpectedWrap.classList.remove("hidden");
+  } else {
+    preview.classList.add("hidden");
+    reportExpectedWrap.classList.add("hidden");
+  }
+  renderReportReasons(kind);
+  reportModal.classList.remove("hidden");
+  document.body.style.overflow = "hidden";
+}
+
+function closeReportModal() {
+  reportModal.classList.add("hidden");
+  reportTarget = null;
+  reportReason = "";
+  showReportModalError("");
+  if (cropLightbox.classList.contains("hidden")) {
+    document.body.style.overflow = "";
+  }
+}
+
+async function submitReport() {
+  if (!reportTarget || !lastRequestId) return;
+  const note = reportNoteEl.value.trim();
+  if (!reportReason) {
+    showReportModalError("Pick a reason.");
+    return;
+  }
+  if (reportReason === "other" && !note) {
+    showReportModalError("Write a short reason.");
+    return;
+  }
+
+  const body = {
+    kind: reportTarget.kind,
+    request_id: lastRequestId,
+    reason: reportReason,
+    note,
+    source_filename: lastSourceFilename || null,
+  };
+  if (reportTarget.kind === "shelf") {
+    body.summary = originalSummary();
+  } else if (reportTarget.det) {
+    const det = reportTarget.det;
+    body.crop_name = cropNameFromUrl(det.crop_url);
+    body.crop_id = det.id;
+    body.predicted = originalPrediction(det);
+    body.expected_sku = reportExpectedEl.value.trim() || null;
+    body.summary = originalSummary();
+  }
+
+  reportSubmitBtn.disabled = true;
+  reportSubmitBtn.textContent = "Sending\u2026";
+  showReportModalError("");
+  try {
+    const resp = await fetch(`${API_BASE}/api/reports`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(apiErrorDetail(data, resp.status, "Could not save the report."));
+    }
+    if (reportTarget.kind === "crop" && reportTarget.det) {
+      reportedCropIds.add(reportTarget.det.id);
+      applyView();
+    } else {
+      shelfReportCount += 1;
+      showShelfReportStatus(
+        shelfReportCount === 1
+          ? "Report saved. You can review it on the data dashboard."
+          : `${shelfReportCount} reports saved for this photo.`
+      );
+    }
+    closeReportModal();
+  } catch (err) {
+    showReportModalError(err.message || "Could not save the report.");
+  } finally {
+    reportSubmitBtn.disabled = false;
+    reportSubmitBtn.textContent = "Submit report";
+  }
+}
+
+document.getElementById("report-shelf-btn").addEventListener("click", () => {
+  openReportModal("shelf");
+});
+reportReasonsEl.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-reason]");
+  if (!btn || !reportTarget) return;
+  reportReason = btn.dataset.reason;
+  renderReportReasons(reportTarget.kind);
+});
+document.getElementById("report-cancel").addEventListener("click", closeReportModal);
+reportModal.addEventListener("click", (e) => {
+  if (e.target === reportModal) closeReportModal();
+});
+reportSubmitBtn.addEventListener("click", () => {
+  submitReport();
 });
 
 /* ---------------- helpers ---------------- */

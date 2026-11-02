@@ -223,6 +223,23 @@ body {
   background: var(--bg);
 }
 
+.btn-sm {
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
+.card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.card-title-row .card-title {
+  margin-bottom: 0;
+}
+
 /* ---------- loader / error ---------- */
 .loader {
   display: flex;
@@ -852,4 +869,137 @@ body {
 
 .lightbox-caption strong {
   font-weight: 600;
+}
+
+/* ---------- reports ---------- */
+.crop-report {
+  align-self: flex-start;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+
+.crop-report:hover {
+  color: #b42318;
+}
+
+.crop-card.crop-reported {
+  border-color: #fdba74;
+}
+
+.crop-card.crop-reported .crop-report {
+  color: var(--orange);
+}
+
+.report-status {
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--green);
+  font-weight: 600;
+}
+
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  overflow: auto;
+  padding: 40px 20px;
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.modal-card {
+  width: min(520px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  background: var(--surface);
+  border-radius: 14px;
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.22);
+  padding: 20px 22px 18px;
+}
+
+.modal-card .card-sub {
+  margin-bottom: 12px;
+}
+
+.report-preview {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  margin-bottom: 14px;
+}
+
+.report-preview img {
+  width: 64px;
+  height: 88px;
+  object-fit: contain;
+  background: #fff;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+}
+
+.report-preview div {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.report-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 8px;
+}
+
+.report-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.report-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 12px;
+}
+
+.report-field input,
+.report-field textarea {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  resize: vertical;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.modal .error {
+  margin-top: 0;
+  margin-bottom: 12px;
 }
