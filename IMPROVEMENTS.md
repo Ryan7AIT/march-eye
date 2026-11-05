@@ -239,9 +239,9 @@ What to do, in order:
 
 **Training (**`train_embedder.py`**)**
 
-- [ ] Catalog-based family sampler (size siblings + flavor siblings).
+- [ ] Catalog-based family sampler (size siblings + flavor siblings). (important 1)
 - [ ] Negatives pool in batches.
-- [ ] ArcFace / CosFace option.
+- [ ] ArcFace / CosFace option. (important 2)
 - [ ] Held-out SKUs + periodic eval + best checkpoint.
 - [ ] WiSE-FT weight averaging experiment.
 - [ ] Optional: canvas 288x832 (more pixels for the volume text) if a bigger GPU is available.

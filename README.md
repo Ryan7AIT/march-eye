@@ -40,6 +40,11 @@ Product identity is **`(sku_id, packaging_type)`**. The same folder name under `
 
 New products are enrolled by inserting embeddings into the gallery — **no full-model retrain**.
 
+## Technical documentation
+
+- [Architecture overview](docs/architecture-overview.html) — system purpose, runtime flow, components, data lifecycle, and delivery status
+- [Implementation guide](docs/implementation-guide.html) — setup, training, gallery building, inference, APIs, operations, and important file structure
+
 ## Current status
 
 | Step | Name | Status |

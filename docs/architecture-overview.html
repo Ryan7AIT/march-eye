@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Architecture overview for the AI Shelf Product Detection system.">
+  <title>Architecture Overview · AI Shelf Detection</title>
+  <link rel="stylesheet" href="documentation.css">
+</head>
+<body>
+  <header class="site-header">
+    <nav class="nav" aria-label="Documentation">
+      <a class="brand" href="architecture-overview.html">
+        <span class="brand-mark">AI</span>
+        <span>Shelf Detection</span>
+      </a>
+      <div class="nav-links">
+        <a href="architecture-overview.html" aria-current="page">Overview</a>
+        <a href="implementation-guide.html">Implementation guide</a>
+        <a href="../README.md">README</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="page">
+    <section class="hero">
+      <div>
+        <span class="eyebrow">System architecture · v2</span>
+        <h1>From shelf photo to SKU facings.</h1>
+        <p class="lede">
+          A two-stage computer-vision system that first locates every product,
+          then identifies each crop against an editable vector gallery. New
+          products can be enrolled without retraining the object detector.
+        </p>
+        <div class="actions">
+          <a class="button" href="#architecture">Explore the architecture</a>
+          <a class="button secondary" href="implementation-guide.html">Read the build guide →</a>
+        </div>
+      </div>
+
+      <aside class="hero-panel" aria-label="System snapshot">
+        <span class="eyebrow">Current runtime</span>
+        <h2>Detection, recognition, review.</h2>
+        <div class="metric-grid">
+          <div class="metric"><strong>2</strong><span>inference stages</span></div>
+          <div class="metric"><strong>768</strong><span>embedding dimensions</span></div>
+          <div class="metric"><strong>430</strong><span>indexed gallery images*</span></div>
+          <div class="metric"><strong>700</strong><span>maximum detections / image</span></div>
+        </div>
+        <p style="margin-top:18px;color:#aebfb8;font-size:.75rem">
+          *Snapshot from <code style="background:#2b3e37;color:#eaf6ef">gallery/metadata.json</code>.
+        </p>
+      </aside>
+    </section>
+
+    <section class="section" id="purpose">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">01 · Purpose</span>
+          <h2>What the system delivers</h2>
+        </div>
+        <p>
+          The application accepts a high-resolution beverage-shelf image and
+          returns annotated detections, SKU identity, packaging type,
+          confidence signals, unknown products, and aggregate facing counts.
+        </p>
+      </div>
+      <div class="grid-4">
+        <article class="card card-accent">
+          <h3>Localize</h3>
+          <p>Find dense product facings with a one-class YOLO model. The detector knows only <code>object</code>.</p>
+        </article>
+        <article class="card card-accent">
+          <h3>Recognize</h3>
+          <p>Encode each crop with fine-tuned DINOv3 and compare it with an in-memory FAISS index.</p>
+        </article>
+        <article class="card card-accent">
+          <h3>Decide</h3>
+          <p>Accept a SKU only when similarity and separation from the runner-up both pass.</p>
+        </article>
+        <article class="card card-accent">
+          <h3>Improve</h3>
+          <p>Correct matches, manage catalog photos, and store mistake reports for later evaluation.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" id="architecture">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">02 · Core flow</span>
+          <h2>End-to-end inference</h2>
+        </div>
+        <p>
+          The web server loads YOLO, DINOv3, and the FAISS gallery once during
+          startup. Analysis is serialized with a lock so shared model and index
+          state remains consistent while requests and catalog updates run.
+        </p>
+      </div>
+
+      <div class="architecture" aria-label="Inference flow diagram">
+        <div class="flow">
+          <div class="flow-box">
+            <span class="flow-label">Input</span>
+            <h3>Shelf photo</h3>
+            <small>JPEG, PNG, WebP or BMP<br>Maximum 25 MB</small>
+          </div>
+          <div class="flow-arrow" aria-hidden="true">→</div>
+          <div class="flow-box orange">
+            <span class="flow-label">Stage 1</span>
+            <h3>YOLO localization</h3>
+            <small>1 class · padded boxes · up to 700 detections</small>
+          </div>
+          <div class="flow-arrow" aria-hidden="true">→</div>
+          <div class="flow-box dark">
+            <span class="flow-label">Stage 2</span>
+            <h3>DINOv3 + FAISS</h3>
+            <small>224 × 640 letterbox · L2 vectors · prototype scoring</small>
+          </div>
+          <div class="flow-arrow" aria-hidden="true">→</div>
+          <div class="flow-box">
+            <span class="flow-label">Output</span>
+            <h3>Results + facings</h3>
+            <small>Boxes · SKU · packaging · unknowns · timing</small>
+          </div>
+        </div>
+      </div>
+
+      <div class="callout info">
+        <span class="callout-icon">i</span>
+        <div>
+          <strong>Product identity is a pair</strong>
+          <p>
+            The canonical key is <code>(sku_id, packaging_type)</code>. A folder
+            named <code>orange_juice</code> under both <code>bottle/</code> and
+            <code>carton/</code> represents two different catalog products.
+            Packaging comes from the winning gallery entry, not from YOLO.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="recognition">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">03 · Recognition logic</span>
+          <h2>How a crop becomes a match</h2>
+        </div>
+        <p>
+          Image-level nearest neighbors supply candidate products. Candidates
+          are then re-scored against per-product prototypes before the final
+          threshold and margin rule is applied.
+        </p>
+      </div>
+      <div class="grid-3">
+        <article class="card">
+          <span class="status">Candidate retrieval</span>
+          <h3 style="margin-top:14px">Top-k gallery images</h3>
+          <p>FAISS <code>IndexFlatIP</code> performs exact inner-product search over normalized vectors, equivalent to cosine similarity.</p>
+          <div class="chip-row"><span class="chip">k = 32</span><span class="chip">exact search</span></div>
+        </article>
+        <article class="card">
+          <span class="status">Product scoring</span>
+          <h3 style="margin-top:14px">Mean or cluster centers</h3>
+          <p>Gallery images collapse into unique products. Larger image sets use two or three k-means centers to preserve visual modes.</p>
+          <div class="chip-row"><span class="chip">mean &lt; 6</span><span class="chip">2 centers ≥ 6</span><span class="chip">3 centers ≥ 10</span></div>
+        </article>
+        <article class="card">
+          <span class="status">Final decision</span>
+          <h3 style="margin-top:14px">Confidence + separation</h3>
+          <p>The best product must clear the similarity threshold and stay far enough ahead of the second distinct product.</p>
+          <div class="chip-row"><span class="chip">threshold = .85</span><span class="chip">margin = .02</span></div>
+        </article>
+      </div>
+      <div class="decision">
+        <div><strong>Recognized</strong><span>score ≥ 0.85 and gap ≥ 0.02</span></div>
+        <div><strong>Below threshold</strong><span>best product is not similar enough</span></div>
+        <div><strong>Low margin</strong><span>top two products are too ambiguous</span></div>
+      </div>
+    </section>
+
+    <section class="section" id="components">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">04 · Components</span>
+          <h2>System boundaries</h2>
+        </div>
+        <p>
+          The repository combines model-serving code, offline training tools,
+          an editable catalog, evaluation dashboards, and a build-free web UI.
+        </p>
+      </div>
+      <div class="grid-3">
+        <article class="card">
+          <h3>FastAPI application</h3>
+          <p><code>app.py</code> owns startup, uploads, analysis, crop correction, result files, and router composition.</p>
+          <div class="chip-row"><span class="chip">FastAPI</span><span class="chip">AnyIO</span><span class="chip">Pydantic</span></div>
+        </article>
+        <article class="card">
+          <h3>Inference engine</h3>
+          <p><code>pipeline.py</code> loads models, runs the two stages, aggregates facings, draws boxes, and updates the live index.</p>
+          <div class="chip-row"><span class="chip">Ultralytics</span><span class="chip">PyTorch</span><span class="chip">OpenCV</span></div>
+        </article>
+        <article class="card">
+          <h3>Recognition library</h3>
+          <p><code>recognize.py</code> contains gallery loading, candidate ranking, prototypes, and the known-versus-unknown rule.</p>
+          <div class="chip-row"><span class="chip">FAISS</span><span class="chip">SciPy</span><span class="chip">NumPy</span></div>
+        </article>
+        <article class="card">
+          <h3>Catalog manager</h3>
+          <p><code>catalog.py</code> and <code>enroll.py</code> create, rename, delete, and visually search products and gallery photos.</p>
+          <div class="chip-row"><span class="chip">live index sync</span><span class="chip">safe paths</span></div>
+        </article>
+        <article class="card">
+          <h3>Quality dashboard</h3>
+          <p><code>dashboard.py</code> reports catalog coverage, duplicates, data leakage, stale index state, and confusing SKU pairs.</p>
+          <div class="chip-row"><span class="chip">data QA</span><span class="chip">similarity QA</span></div>
+        </article>
+        <article class="card">
+          <h3>Human feedback</h3>
+          <p><code>reports.py</code> preserves shelf and crop mistakes after temporary inference results are pruned.</p>
+          <div class="chip-row"><span class="chip">review loop</span><span class="chip">persistent media</span></div>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" id="data">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">05 · Data lifecycle</span>
+          <h2>Two assets, two training loops</h2>
+        </div>
+        <p>
+          Localization and recognition evolve independently. Dense-shelf boxes
+          improve the detector; per-SKU product photos improve the embedding
+          gallery and can optionally fine-tune the encoder.
+        </p>
+      </div>
+      <div class="grid-2">
+        <article class="card card-accent">
+          <h3>Detector lifecycle</h3>
+          <ol>
+            <li>Prepare official SKU-110K train, validation, and test lists.</li>
+            <li>Train a one-class YOLO detector with dense-shelf settings.</li>
+            <li>Evaluate held-out recall and inspect predicted boxes.</li>
+            <li>Deploy <code>best.pt</code> under <code>runs/sku110k_s/weights/</code>.</li>
+          </ol>
+        </article>
+        <article class="card card-accent">
+          <h3>Recognizer lifecycle</h3>
+          <ol>
+            <li>Organize photos as <code>{packaging}/{sku_id}/{image}</code>.</li>
+            <li>Optionally fine-tune DINOv3 with supervised contrastive learning.</li>
+            <li>Embed all photos and write FAISS index plus matching metadata.</li>
+            <li>Add or remove gallery images live through the catalog API.</li>
+          </ol>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" id="operations">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">06 · Runtime view</span>
+          <h2>Files, state, and retention</h2>
+        </div>
+        <p>
+          Models and catalog vectors are long-lived process state. Analysis
+          artifacts are intentionally temporary; confirmed data and reports are
+          copied into persistent folders.
+        </p>
+      </div>
+      <table class="data-table">
+        <thead>
+          <tr><th>Asset</th><th>Location</th><th>Lifecycle</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Detector weights</td><td><code>runs/sku110k_s/weights/best.pt</code></td><td>Loaded once at app startup</td></tr>
+          <tr><td>Embedding model</td><td><code>runs/dinov3_ft/</code></td><td>Loaded once; must match gallery metadata</td></tr>
+          <tr><td>Product gallery</td><td><code>data/single_products/</code></td><td>Persistent source of truth for catalog images</td></tr>
+          <tr><td>Vector index</td><td><code>gallery/faiss.index</code> + <code>metadata.json</code></td><td>Persisted and synchronized by catalog mutations</td></tr>
+          <tr><td>Analysis results</td><td><code>tmp/web/{request_id}/</code></td><td>Temporary; newest 10 request folders retained</td></tr>
+          <tr><td>Mistake reports</td><td><code>data/reports/</code></td><td>Persistent copies with metadata and media</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="section" id="status">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">07 · Delivery status</span>
+          <h2>Implemented vs. planned</h2>
+        </div>
+        <p>
+          Unknown decisions and manual enrollment exist today. Automated
+          unknown clustering and a formal production calibration workflow
+          remain future work.
+        </p>
+      </div>
+      <div class="grid-3">
+        <article class="card">
+          <span class="status">Implemented</span>
+          <h3 style="margin-top:14px">Core serving</h3>
+          <p>Upload, detect, recognize, annotate, aggregate facings, and return structured JSON.</p>
+        </article>
+        <article class="card">
+          <span class="status">Implemented</span>
+          <h3 style="margin-top:14px">Catalog operations</h3>
+          <p>Create SKUs, add images, update the live index, search visually, and save corrections.</p>
+        </article>
+        <article class="card">
+          <span class="status planned">Planned</span>
+          <h3 style="margin-top:14px">Unknown discovery</h3>
+          <p>Collect unknown embeddings, cluster repeated products, and present batches for human approval.</p>
+        </article>
+      </div>
+      <div class="callout">
+        <span class="callout-icon">!</span>
+        <div>
+          <strong>Production licensing decision required</strong>
+          <p>
+            The current detector uses Ultralytics, which is AGPL unless covered
+            by a commercial license. Evaluate a permissively licensed detector
+            such as RT-DETR before commercial deployment.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>AI Shelf Product Detection · Architecture overview</span>
+      <a href="implementation-guide.html">Continue to the implementation guide →</a>
+    </footer>
+  </main>
+</body>
+</html>

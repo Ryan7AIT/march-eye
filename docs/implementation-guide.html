@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Detailed implementation and operations guide for AI Shelf Product Detection.">
+  <title>Implementation Guide · AI Shelf Detection</title>
+  <link rel="stylesheet" href="documentation.css">
+</head>
+<body>
+  <header class="site-header">
+    <nav class="nav" aria-label="Documentation">
+      <a class="brand" href="architecture-overview.html">
+        <span class="brand-mark">AI</span>
+        <span>Shelf Detection</span>
+      </a>
+      <div class="nav-links">
+        <a href="architecture-overview.html">Overview</a>
+        <a href="implementation-guide.html" aria-current="page">Implementation guide</a>
+        <a href="../README.md">README</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="page">
+    <section class="hero" style="min-height:520px">
+      <div>
+        <span class="eyebrow">Technical documentation</span>
+        <h1>Build, run, and extend the pipeline.</h1>
+        <p class="lede">
+          A step-by-step guide to local setup, detector training, gallery
+          construction, inference, catalog maintenance, APIs, and the files
+          that own each responsibility.
+        </p>
+      </div>
+      <aside class="hero-panel">
+        <h2>Fast path</h2>
+        <pre><code>python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install torch
+pip install -r requirements.txt
+python -m uvicorn app:app --port 8000</code></pre>
+        <p style="color:#b9c8c2">Open <strong style="color:#fff">http://127.0.0.1:8000</strong> after the models finish loading.</p>
+      </aside>
+    </section>
+
+    <div class="split">
+      <aside class="toc">
+        <strong>On this page</strong>
+        <a href="#prerequisites">1. Prerequisites</a>
+        <a href="#setup">2. Local setup</a>
+        <a href="#data">3. Prepare data</a>
+        <a href="#detector">4. Train detector</a>
+        <a href="#embedder">5. Train embedder</a>
+        <a href="#gallery">6. Build gallery</a>
+        <a href="#serve">7. Run and analyze</a>
+        <a href="#matching">8. Matching details</a>
+        <a href="#catalog">9. Catalog workflow</a>
+        <a href="#api">10. API reference</a>
+        <a href="#files">11. File structure</a>
+        <a href="#testing">12. Tests and QA</a>
+        <a href="#operations">13. Operations</a>
+      </aside>
+
+      <article class="prose">
+        <section id="prerequisites">
+          <span class="eyebrow">Step 01</span>
+          <h2>Prerequisites</h2>
+          <div class="grid-2">
+            <div class="card">
+              <h3>Required</h3>
+              <ul>
+                <li>Python 3.12</li>
+                <li>Windows PowerShell commands shown below</li>
+                <li>Detector weights and the fine-tuned DINOv3 folder</li>
+                <li>Gallery index built with the same embedding model</li>
+              </ul>
+            </div>
+            <div class="card">
+              <h3>Optional</h3>
+              <ul>
+                <li>NVIDIA CUDA for faster training and inference</li>
+                <li>Git LFS for <code>model.safetensors</code></li>
+                <li>SKU-110K dataset for detector retraining</li>
+                <li>Hugging Face access for the gated base DINOv3 model</li>
+              </ul>
+            </div>
+          </div>
+          <div class="callout info">
+            <span class="callout-icon">i</span>
+            <div>
+              <strong>CPU fallback is automatic</strong>
+              <p>The runtime defaults to CUDA, but <code>ShelfPipeline</code> switches to CPU when CUDA is unavailable. Training DINOv3 on CPU is possible but impractically slow.</p>
+            </div>
+          </div>
+        </section>
+
+        <section id="setup">
+          <span class="eyebrow">Step 02</span>
+          <h2>Local setup</h2>
+          <div class="step-card">
+            <span class="step-number">1</span>
+            <h3>Create and activate the environment</h3>
+            <pre><code>git clone &lt;repo-url&gt;
+cd ai-marchup-v2
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1</code></pre>
+          </div>
+          <div class="step-card">
+            <span class="step-number">2</span>
+            <h3>Install PyTorch, then application dependencies</h3>
+            <pre><code># CPU build; use the matching CUDA command from pytorch.org for GPU
+pip install torch
+pip install -r requirements.txt</code></pre>
+            <p>Main packages: PyTorch, Transformers, Ultralytics, FAISS CPU, FastAPI, OpenCV, Pillow, SciPy, and Uvicorn.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-number">3</span>
+            <h3>Verify required runtime assets</h3>
+            <pre><code>runs/sku110k_s/weights/best.pt
+runs/dinov3_ft/config.json
+runs/dinov3_ft/model.safetensors
+gallery/faiss.index
+gallery/metadata.json
+data/single_products/</code></pre>
+          </div>
+        </section>
+
+        <section id="data">
+          <span class="eyebrow">Step 03</span>
+          <h2>Prepare the data</h2>
+          <h3>Detector data</h3>
+          <p>
+            Stage 1 uses the official pre-split SKU-110K structure. Labels are
+            YOLO-format one-class boxes. <code>train_yolo.py</code> does not
+            copy images: it writes absolute image lists under
+            <code>yolo_data/</code>.
+          </p>
+          <pre><code>data/SKU-110K/
+├── images/
+│   ├── train/
+│   ├── val/
+│   └── test/
+└── labels/
+    ├── train/
+    ├── val/
+    └── test/</code></pre>
+
+          <h3>Recognition data</h3>
+          <p>
+            Every directory is one catalog product. Folder names are the
+            machine-facing SKU IDs; packaging is encoded by the parent folder.
+          </p>
+          <pre><code>data/single_products/
+├── bottle/
+│   ├── frutty_1l_orange/
+│   │   ├── front.jpg
+│   │   └── shelf_crop.jpg
+│   └── cola_500ml/
+├── can/
+└── carton/</code></pre>
+          <div class="callout">
+            <span class="callout-icon">!</span>
+            <div>
+              <strong>Use several diverse images per product</strong>
+              <p>The dashboard flags fewer than three gallery photos. Include front views, shelf crops, lighting variation, and slight viewpoint changes. Avoid putting the same photo under two products.</p>
+            </div>
+          </div>
+        </section>
+
+        <section id="detector">
+          <span class="eyebrow">Step 04</span>
+          <h2>Train Stage 1: localization</h2>
+          <p>
+            The detector solves only one task: “is this a product facing?” It
+            does not predict brand or packaging. This makes localization stable
+            when the catalog changes.
+          </p>
+          <div class="step-card">
+            <span class="step-number">1</span>
+            <h3>Prepare lists without training</h3>
+            <pre><code>python train_yolo.py --prepare-only</code></pre>
+            <p>This validates image/label pairs and writes <code>yolo_data/data.yaml</code> plus train, validation, and optional test lists.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-number">2</span>
+            <h3>Run a small smoke test</h3>
+            <pre><code>python train_yolo.py `
+  --max-train-images 100 `
+  --max-val-images 20 `
+  --epochs 10 --imgsz 640 --batch 4 --device 0</code></pre>
+          </div>
+          <div class="step-card">
+            <span class="step-number">3</span>
+            <h3>Train the full detector</h3>
+            <pre><code>python train_yolo.py `
+  --epochs 70 --imgsz 980 --batch 3 --device 0 `
+  --name sku110k_s</code></pre>
+            <p>Dense shelves use <code>max_det=700</code>. Training keeps official splits, uses early stopping, and evaluates the test split when present.</p>
+          </div>
+          <table class="data-table">
+            <thead><tr><th>Runtime setting</th><th>Default</th><th>Reason</th></tr></thead>
+            <tbody>
+              <tr><td><code>imgsz</code></td><td>1024</td><td>Preserves small products in wide shelf images</td></tr>
+              <tr><td><code>conf</code></td><td>0.45</td><td>Filters weak boxes before recognition</td></tr>
+              <tr><td><code>iou</code></td><td>0.50</td><td>Controls overlap suppression</td></tr>
+              <tr><td><code>max_det</code></td><td>700</td><td>Avoids the usual 300-box ceiling on dense shelves</td></tr>
+              <tr><td><code>pad</code></td><td>5%</td><td>Adds context around each crop</td></tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section id="embedder">
+          <span class="eyebrow">Step 05</span>
+          <h2>Fine-tune Stage 2: embeddings</h2>
+          <p>
+            The deployed model in <code>runs/dinov3_ft/</code> is a DINOv3
+            ViT-B/16 checkpoint fine-tuned with supervised contrastive loss.
+            The last transformer blocks and final normalization layer are
+            trained while the rest stays frozen.
+          </p>
+          <pre><code>python train_embedder.py `
+  --source data/single_products `
+  --out runs/dinov3_ft `
+  --device cuda `
+  --steps 600 `
+  --skus-per-batch 12 `
+  --imgs-per-sku 6</code></pre>
+          <div class="grid-2">
+            <div class="card">
+              <h3>Batch strategy</h3>
+              <p>P × K batches contain multiple views of each SKU. Roughly half the products are selected from the same brand family to create difficult negatives.</p>
+            </div>
+            <div class="card">
+              <h3>Augmentation</h3>
+              <p>Mild crop, color, glare, blur, and downscale simulate shelf conditions. Horizontal flips are avoided because they reverse label text.</p>
+            </div>
+          </div>
+          <p>
+            Exact byte matches under <code>data/eval/</code> are excluded from
+            training to prevent evaluation leakage. The training run writes
+            Hugging Face model files, <code>loss.csv</code>,
+            <code>loss.png</code>, and <code>train_info.json</code>.
+          </p>
+        </section>
+
+        <section id="gallery">
+          <span class="eyebrow">Step 06</span>
+          <h2>Build the vector gallery</h2>
+          <p>
+            Gallery and query images must use the same checkpoint and the same
+            preprocessing canvas. Startup deliberately fails if metadata does
+            not match the configured embedder.
+          </p>
+          <pre><code>python embed_gallery.py `
+  --source data/single_products `
+  --out gallery `
+  --model runs/dinov3_ft `
+  --device cpu</code></pre>
+          <div class="step-card">
+            <span class="step-number">1</span>
+            <h3>Preprocess</h3>
+            <p>Fit the full product onto a black portrait canvas. For ViT-B/16, the configured target becomes <code>224 × 640</code>, divisible by the patch size.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-number">2</span>
+            <h3>Embed</h3>
+            <p>Take the DINOv3 CLS token and L2-normalize it to a 768-dimensional <code>float32</code> vector.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-number">3</span>
+            <h3>Index</h3>
+            <p>Insert vectors into <code>faiss.IndexFlatIP</code> and write <code>faiss.index</code> plus model, canvas, and per-image identity metadata.</p>
+          </div>
+        </section>
+
+        <section id="serve">
+          <span class="eyebrow">Step 07</span>
+          <h2>Run the application</h2>
+          <pre><code>python -m uvicorn app:app --host 127.0.0.1 --port 8000</code></pre>
+          <p>At startup, the server:</p>
+          <ol>
+            <li>selects CUDA or falls back to CPU;</li>
+            <li>loads detector weights, the embedding model, FAISS, and metadata;</li>
+            <li>checks model and canvas compatibility;</li>
+            <li>builds per-product prototypes;</li>
+            <li>runs one detector and embedding warm-up pass.</li>
+          </ol>
+          <table class="data-table">
+            <thead><tr><th>Page</th><th>URL</th><th>Purpose</th></tr></thead>
+            <tbody>
+              <tr><td>Recognition UI</td><td><code>/</code></td><td>Upload shelves, inspect crops, correct matches, report mistakes</td></tr>
+              <tr><td>Data dashboard</td><td><code>/dashboard.html</code></td><td>Catalog health, evaluation coverage, duplicates, similar products</td></tr>
+              <tr><td>Catalog manager</td><td><code>/catalog.html</code></td><td>Create and edit SKUs and gallery images</td></tr>
+              <tr><td>OpenAPI</td><td><code>/docs</code></td><td>Interactive API schema generated by FastAPI</td></tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section id="matching">
+          <span class="eyebrow">Step 08</span>
+          <h2>Analyze and match a shelf</h2>
+          <p>For each uploaded image, <code>ShelfPipeline._analyze()</code> performs the following sequence:</p>
+          <div class="step-card">
+            <span class="step-number">1</span>
+            <h3>Validate and decode</h3>
+            <p>The API accepts JPEG, PNG, WebP, and BMP up to 25 MB. OpenCV decodes bytes and rejects invalid images.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-number">2</span>
+            <h3>Detect and crop</h3>
+            <p>YOLO returns boxes and detector confidence. Boxes expand by 5%, clamp to image bounds, and are saved as JPEG crops.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-number">3</span>
+            <h3>Embed in batches</h3>
+            <p>Written crop files are embedded in batches of 32, ensuring recognition sees the same JPEG pixels shown by the UI.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-number">4</span>
+            <h3>Retrieve and re-rank</h3>
+            <p>Retrieve 32 image neighbors, collapse them by <code>(sku_id, packaging)</code>, and score each candidate against its product prototype.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-number">5</span>
+            <h3>Accept or defer</h3>
+            <p>Recognize only when the best score is at least <code>0.85</code> and its gap over the runner-up is at least <code>0.02</code>. Otherwise return <code>unknown</code>.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-number">6</span>
+            <h3>Aggregate and persist</h3>
+            <p>Count recognized products by identity, draw green or orange boxes, save output files, and prune old result folders to the newest ten.</p>
+          </div>
+
+          <h3>Response shape</h3>
+          <pre><code>{
+  "request_id": "20261105_181500_a1b2c3",
+  "summary": {
+    "total_detections": 42,
+    "recognized": 37,
+    "unknown": 5
+  },
+  "detections": [{
+    "id": 0,
+    "sku_id": "frutty_1l_orange",
+    "packaging": "bottle",
+    "status": "recognized",
+    "det_conf": 0.91,
+    "similarity": 0.93,
+    "margin": 0.07,
+    "box": [120, 84, 242, 478],
+    "crop_url": "/results/.../crops/0000_0.91.jpg"
+  }],
+  "timings_ms": {
+    "detect": 410.2,
+    "recognize": 683.4,
+    "total": 1128.7
+  }
+}</code></pre>
+        </section>
+
+        <section id="catalog">
+          <span class="eyebrow">Step 09</span>
+          <h2>Maintain and enroll products</h2>
+          <h3>Correction workflow</h3>
+          <ol>
+            <li>Analyze a shelf image.</li>
+            <li>Choose the correct SKU and packaging for a misidentified crop.</li>
+            <li>Save the correction; the crop is copied into the product folder.</li>
+            <li>Rebuild the index when using the basic <code>/api/save-crop</code> correction route.</li>
+          </ol>
+          <pre><code>python embed_gallery.py `
+  --source data/single_products `
+  --out gallery `
+  --model runs/dinov3_ft</code></pre>
+
+          <h3>Catalog manager workflow</h3>
+          <p>
+            Changes made through <code>/api/catalog</code> update both disk and
+            the live FAISS index when the main application is running. Adding
+            photos embeds only new files; deleting images rebuilds an exact
+            flat index from retained vectors; renaming updates metadata paths.
+          </p>
+          <div class="callout info">
+            <span class="callout-icon">i</span>
+            <div>
+              <strong>Standalone dashboard has no live model</strong>
+              <p>When <code>dashboard:app</code> runs on port 8001, catalog disk operations still work, but visual search and automatic index synchronization are unavailable. Rebuild the gallery manually afterward.</p>
+            </div>
+          </div>
+        </section>
+
+        <section id="api">
+          <span class="eyebrow">Step 10</span>
+          <h2>API reference</h2>
+          <table class="data-table">
+            <thead><tr><th>Method</th><th>Endpoint</th><th>Responsibility</th></tr></thead>
+            <tbody>
+              <tr><td>POST</td><td><code>/api/analyze</code></td><td>Analyze one uploaded shelf image</td></tr>
+              <tr><td>GET</td><td><code>/api/gallery</code></td><td>List representative indexed products</td></tr>
+              <tr><td>GET</td><td><code>/api/skus</code></td><td>List product folders on disk</td></tr>
+              <tr><td>POST</td><td><code>/api/save-crop</code></td><td>Copy a corrected result crop into the gallery tree</td></tr>
+              <tr><td>GET/POST</td><td><code>/api/catalog/skus</code></td><td>List or create products</td></tr>
+              <tr><td>GET/PATCH/DELETE</td><td><code>/api/catalog/skus/{packaging}/{sku}</code></td><td>Read, rename, move, or delete a product</td></tr>
+              <tr><td>POST/DELETE</td><td><code>/api/catalog/skus/{packaging}/{sku}/images</code></td><td>Add or remove gallery images</td></tr>
+              <tr><td>POST</td><td><code>/api/catalog/search-image</code></td><td>Find visually similar products</td></tr>
+              <tr><td>GET</td><td><code>/api/dashboard/overview</code></td><td>Catalog and evaluation quality checks</td></tr>
+              <tr><td>GET</td><td><code>/api/dashboard/similarity</code></td><td>Most confusable catalog product pairs</td></tr>
+              <tr><td>GET/POST/DELETE</td><td><code>/api/reports</code></td><td>Manage persistent shelf and crop mistake reports</td></tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section id="files">
+          <span class="eyebrow">Step 11</span>
+          <h2>Important file structure</h2>
+          <div class="file-tree"><span class="tree-key">ai-marchup-v2/</span>
+├── <span class="tree-key">app.py</span>                 <span class="tree-note"># FastAPI composition, startup, analyze API</span>
+├── <span class="tree-key">pipeline.py</span>            <span class="tree-note"># Models, end-to-end inference, live index updates</span>
+├── <span class="tree-key">recognize.py</span>           <span class="tree-note"># FAISS search, prototypes, decision policy, CLI</span>
+├── <span class="tree-key">embed_gallery.py</span>       <span class="tree-note"># DINOv3 preprocessing and gallery index builder</span>
+├── catalog.py             <span class="tree-note"># Catalog REST API and live synchronization</span>
+├── enroll.py              <span class="tree-note"># Safe product/image filesystem operations</span>
+├── dashboard.py           <span class="tree-note"># Data QA and similarity analytics API</span>
+├── reports.py             <span class="tree-note"># Persistent mistake reporting</span>
+├── train_yolo.py          <span class="tree-note"># SKU-110K preparation, training, test evaluation</span>
+├── train_embedder.py      <span class="tree-note"># DINOv3 supervised-contrastive fine-tuning</span>
+├── eval_similarity.py     <span class="tree-note"># Recognition evaluation and threshold analysis</span>
+├── auto_label.py          <span class="tree-note"># Legacy OWLv2 pseudo-labeling workflow</span>
+├── plot_labels.py         <span class="tree-note"># Visual inspection of YOLO labels</span>
+│
+├── <span class="tree-key">web/</span>                   <span class="tree-note"># Build-free HTML, CSS, and JavaScript UIs</span>
+│   ├── index.html / app.js / style.css
+│   ├── catalog.html / catalog.js / catalog.css
+│   └── dashboard.html / dashboard.js / dashboard.css
+│
+├── <span class="tree-key">data/</span>
+│   ├── single_products/   <span class="tree-note"># {bottle|can|carton}/{sku_id}/images</span>
+│   ├── SKU-110K/          <span class="tree-note"># Detector training data; normally gitignored</span>
+│   ├── eval/              <span class="tree-note"># Known and unknown recognition evaluation crops</span>
+│   └── reports/           <span class="tree-note"># Persistent user-reported mistakes</span>
+│
+├── <span class="tree-key">gallery/</span>
+│   ├── faiss.index        <span class="tree-note"># Normalized embedding vectors</span>
+│   └── metadata.json      <span class="tree-note"># Identity, model, canvas, and image paths</span>
+│
+├── <span class="tree-key">runs/</span>
+│   ├── sku110k_s/weights/best.pt
+│   └── dinov3_ft/         <span class="tree-note"># Fine-tuned Hugging Face checkpoint</span>
+│
+├── yolo_data/             <span class="tree-note"># Generated split lists and data.yaml</span>
+├── tmp/web/               <span class="tree-note"># Temporary per-request output; newest 10 kept</span>
+├── tests/                 <span class="tree-note"># Unit tests for matching, catalog, reports, labels</span>
+└── <span class="tree-key">docs/</span>
+    ├── architecture-overview.html
+    ├── implementation-guide.html
+    └── documentation.css</div>
+
+          <h3>Ownership rules</h3>
+          <table class="data-table">
+            <thead><tr><th>If you need to change…</th><th>Start here</th></tr></thead>
+            <tbody>
+              <tr><td>Detection thresholds, box padding, batching, retention</td><td><code>PipelineConfig</code> in <code>pipeline.py</code></td></tr>
+              <tr><td>Known/unknown policy or prototype construction</td><td><code>recognize.py</code></td></tr>
+              <tr><td>Image preprocessing or embedding model</td><td><code>embed_gallery.py</code>, then rebuild the gallery</td></tr>
+              <tr><td>Upload validation or top-level routes</td><td><code>app.py</code></td></tr>
+              <tr><td>Product and image CRUD</td><td><code>catalog.py</code> and <code>enroll.py</code></td></tr>
+              <tr><td>Browser behavior or layout</td><td><code>web/</code></td></tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section id="testing">
+          <span class="eyebrow">Step 12</span>
+          <h2>Tests and quality checks</h2>
+          <h3>Automated tests</h3>
+          <pre><code>python -m pytest</code></pre>
+          <p>
+            Current tests cover recognition decisions, gallery metadata,
+            catalog operations, report persistence, and label utilities. Model
+            inference itself is better validated with held-out image sets.
+          </p>
+          <h3>Recognition evaluation</h3>
+          <pre><code>python eval_similarity.py --dinov3-model runs/dinov3_ft</code></pre>
+          <p>
+            Keep evaluation photos separate from gallery and training images.
+            Tune threshold and margin on known and unknown shelf crops, not on
+            gallery self-matches.
+          </p>
+          <h3>Data dashboard checklist</h3>
+          <ul>
+            <li>No identical photo assigned to different SKUs.</li>
+            <li>No gallery images copied into evaluation sets.</li>
+            <li>At least three useful images per product.</li>
+            <li>Every product has held-out evaluation coverage.</li>
+            <li>FAISS metadata matches files currently on disk.</li>
+            <li>Nearest cross-product pairs are visually reviewed.</li>
+          </ul>
+        </section>
+
+        <section id="operations">
+          <span class="eyebrow">Step 13</span>
+          <h2>Operations and troubleshooting</h2>
+          <table class="data-table">
+            <thead><tr><th>Symptom</th><th>Likely cause</th><th>Action</th></tr></thead>
+            <tbody>
+              <tr><td>Startup says gallery does not match embedder</td><td>Index built with a different model or canvas</td><td>Re-run <code>embed_gallery.py --model runs/dinov3_ft</code></td></tr>
+              <tr><td>Missing <code>faiss.index</code></td><td>Gallery was never built or file was not deployed</td><td>Build the gallery and deploy both index and metadata</td></tr>
+              <tr><td>CUDA requested but unavailable</td><td>CPU-only PyTorch or no compatible GPU</td><td>Continue on CPU or install the matching CUDA build</td></tr>
+              <tr><td>Many products are missed</td><td>Detector threshold too high or weak detector recall</td><td>Inspect Stage 1 predictions; calibrate <code>det_conf</code> before changing recognition</td></tr>
+              <tr><td>Known products become unknown</td><td>Threshold too strict, weak gallery, domain gap</td><td>Add diverse photos and evaluate threshold on held-out crops</td></tr>
+              <tr><td>Lookalikes are confused</td><td>Low product separation</td><td>Add hard examples, inspect prototype quality, fine-tune with hard negatives</td></tr>
+              <tr><td>New correction is not recognized</td><td><code>/api/save-crop</code> copies to disk but does not update FAISS</td><td>Rebuild the gallery or add through the catalog manager</td></tr>
+            </tbody>
+          </table>
+
+          <div class="callout">
+            <span class="callout-icon">!</span>
+            <div>
+              <strong>Configuration cleanup recommended</strong>
+              <p><code>PipelineConfig</code> currently assigns <code>yolo_weights</code> twice; Python uses the second value, <code>runs/sku110k_s/weights/best.pt</code>. Remove the obsolete assignment to avoid confusion before adding environment-based configuration.</p>
+            </div>
+          </div>
+
+          <h3>Production hardening checklist</h3>
+          <ul>
+            <li>Restrict CORS instead of allowing every origin.</li>
+            <li>Put authentication in front of catalog mutation and report deletion APIs.</li>
+            <li>Replace relative runtime paths with explicit configuration.</li>
+            <li>Run one inference worker per loaded model set or use a dedicated model service.</li>
+            <li>Monitor detection count, unknown rate, latency, and report reasons.</li>
+            <li>Confirm detector and model licenses for the target deployment.</li>
+            <li>Back up <code>data/single_products/</code>, <code>gallery/</code>, and <code>data/reports/</code>.</li>
+          </ul>
+        </section>
+      </article>
+    </div>
+
+    <footer class="footer">
+      <span>AI Shelf Product Detection · Implementation guide</span>
+      <a href="architecture-overview.html">← Return to architecture overview</a>
+    </footer>
+  </main>
+</body>
+</html>
