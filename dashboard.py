@@ -33,6 +33,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
+from auth import configure_auth
 from catalog import router as catalog_router
 from reports import router as reports_router
 
@@ -654,6 +655,7 @@ def media(rel: str):
 
 
 app = FastAPI(title="Catalog data dashboard")
+configure_auth(app)
 app.include_router(router)
 app.include_router(catalog_router)
 app.include_router(reports_router)

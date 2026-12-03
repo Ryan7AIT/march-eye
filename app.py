@@ -14,16 +14,18 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from auth import configure_auth
 from catalog import router as catalog_router
 from dashboard import router as dashboard_router
 from enroll import EnrollError, list_skus, save_crop
 from pipeline import PipelineConfig, ShelfPipeline
+from remote_gpu import RemoteGpuError
 from reports import router as reports_router
 
 logger = logging.getLogger("shelf-app")
@@ -48,23 +50,39 @@ class SaveCropRequest(BaseModel):
 async def lifespan(app: FastAPI):
     global pipeline
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-    logger.info("Loading models (YOLO + DINOv3 + FAISS gallery)...")
     config = PipelineConfig()
     config.results_root.mkdir(parents=True, exist_ok=True)
+    if config.gpu_worker_url:
+        logger.info("Starting in remote GPU mode (worker=%s)...", config.gpu_worker_url)
+    else:
+        logger.info("Loading local models (YOLO + DINOv3 + FAISS gallery)...")
     pipeline = ShelfPipeline(config)
     app.state.pipeline = pipeline
-    logger.info(
-        "Ready: detector=%s, embedder=%s, %d gallery vectors, %d catalog products",
-        config.yolo_weights,
-        config.embedder_model,
-        pipeline.index.ntotal,
-        len(pipeline.sku_catalog),
-    )
+    if pipeline.mode == "remote":
+        logger.info(
+            "Ready (remote GPU): worker=%s, gallery=%s, %d gallery vectors, %d catalog products",
+            config.gpu_worker_url,
+            pipeline.embedder_model_id,
+            pipeline.index.ntotal,
+            len(pipeline.sku_catalog),
+        )
+    else:
+        logger.info(
+            "Ready (local): detector=%s, embedder=%s, %d gallery vectors, %d catalog products",
+            config.yolo_weights,
+            config.embedder_model,
+            pipeline.index.ntotal,
+            len(pipeline.sku_catalog),
+        )
     yield
+    if pipeline is not None:
+        pipeline.close()
     app.state.pipeline = None
 
 
 app = FastAPI(title="Shelf Product Recognition", lifespan=lifespan)
+
+configure_auth(app)
 
 app.add_middleware(
     CORSMiddleware,
@@ -81,6 +99,25 @@ app.include_router(catalog_router)
 app.include_router(reports_router)
 
 
+@app.get("/api/health")
+async def health(check_gpu: bool = Query(False)):
+    if pipeline is None:
+        return JSONResponse({"status": "loading"}, status_code=503)
+    payload: dict = {
+        "status": "ok",
+        "mode": pipeline.mode,
+        "gallery_vectors": pipeline.index.ntotal,
+        "catalog_products": len(pipeline.sku_catalog),
+        "embedder_model": pipeline.embedder_model_id,
+    }
+    if check_gpu:
+        try:
+            payload["gpu"] = await anyio.to_thread.run_sync(pipeline.check_gpu_health)
+        except RemoteGpuError as exc:
+            payload["gpu"] = {"status": "offline", "detail": str(exc)}
+    return payload
+
+
 @app.post("/api/analyze")
 async def analyze(file: UploadFile = File(...)):
     if file.content_type not in ALLOWED_CONTENT_TYPES:
@@ -93,8 +130,10 @@ async def analyze(file: UploadFile = File(...)):
         raise HTTPException(400, "Empty file")
 
     try:
-        # Inference is CPU-bound; run in a worker thread to keep the loop free.
+        # Inference is CPU- or network-bound; run in a worker thread to keep the loop free.
         result = await anyio.to_thread.run_sync(pipeline.analyze, contents)
+    except RemoteGpuError as exc:
+        raise HTTPException(exc.status_code, str(exc))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 

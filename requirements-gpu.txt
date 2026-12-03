@@ -1,0 +1,11 @@
+# RunPod GPU worker dependencies (YOLO detector + DINOv3 embedder).
+# Install inside a RunPod PyTorch CUDA container (venv --system-site-packages)
+# so the container's CUDA-enabled torch/torchvision wheels are preserved.
+transformers>=4.56
+ultralytics>=8.3.0
+opencv-python-headless>=4.8
+Pillow>=10.0
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+safetensors>=0.4

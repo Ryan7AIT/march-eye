@@ -30,6 +30,7 @@ from enroll import (
     sanitize_sku_id,
     sku_dir_of,
 )
+from remote_gpu import RemoteGpuError
 
 GALLERY_ROOT = Path("data/single_products")
 GALLERY_DIR = Path("gallery")
@@ -331,7 +332,11 @@ async def add_images_api(
             errors.append(f"{upload.filename}: {exc}")
     if not saved and errors:
         raise HTTPException(400, "; ".join(errors))
-    indexed = await sync_add(request, saved)
+    try:
+        indexed = await sync_add(request, saved)
+    except RemoteGpuError as exc:
+        indexed = False
+        errors.append(f"Saved to disk, but live index update skipped: {exc}")
     return {
         "saved": saved,
         "errors": errors,
@@ -373,7 +378,10 @@ async def search_image_api(request: Request, file: UploadFile = File(...)):
     except EnrollError as exc:
         raise http_enroll(exc)
 
-    result = await anyio.to_thread.run_sync(pipeline.search_similar, image)
+    try:
+        result = await anyio.to_thread.run_sync(pipeline.search_similar, image)
+    except RemoteGpuError as exc:
+        raise HTTPException(exc.status_code, str(exc))
     catalog = { (row["packaging_type"], row["sku_id"]): row for row in list_catalog_skus(GALLERY_ROOT) }
     skus = []
     for row in result["skus"]:

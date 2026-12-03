@@ -25,10 +25,14 @@ from pathlib import Path
 
 import faiss
 import numpy as np
-import open_clip
-import torch
 from PIL import Image
-from tqdm import tqdm
+
+try:
+    from tqdm import tqdm
+except ImportError:  # lightweight VPS env without tqdm
+
+    def tqdm(iterable, **_kwargs):
+        return iterable
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 PACKAGING_CLASSES = ("bottle", "can", "carton")
@@ -230,8 +234,9 @@ class DinoV3Embedder:
                 self.patch_size,
             )
 
-    @torch.inference_mode()
     def embed_pils(self, images: list[Image.Image]) -> np.ndarray:
+        import torch
+
         canvases = [
             letterbox_rect(image, self.canvas_width, self.canvas_height) for image in images
         ]
@@ -242,8 +247,9 @@ class DinoV3Embedder:
             do_center_crop=False,
         )
         inputs = {key: value.to(self.device) for key, value in inputs.items()}
-        cls = self.model(**inputs).last_hidden_state[:, 0].float()
-        cls = cls / cls.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        with torch.inference_mode():
+            cls = self.model(**inputs).last_hidden_state[:, 0].float()
+            cls = cls / cls.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         return cls.cpu().numpy().astype(np.float32)
 
     def embed_paths(self, paths: list[Path], batch_size: int) -> np.ndarray:
@@ -278,8 +284,9 @@ class SiglipEmbedder:
         self.model = AutoModel.from_pretrained(model_id).to(device).eval()
         self.image_size = _processor_image_size(self.processor)
 
-    @torch.inference_mode()
     def embed_pils(self, images: list[Image.Image]) -> np.ndarray:
+        import torch
+
         canvases = [letterbox(image, self.image_size) for image in images]
         inputs = self.processor(
             images=canvases,
@@ -288,11 +295,12 @@ class SiglipEmbedder:
             do_center_crop=False,
         )
         pixel_values = inputs["pixel_values"].to(self.device)
-        feats = self.model.get_image_features(pixel_values=pixel_values)
-        if not isinstance(feats, torch.Tensor):
-            feats = feats.pooler_output
-        feats = feats.float()
-        feats = feats / feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        with torch.inference_mode():
+            feats = self.model.get_image_features(pixel_values=pixel_values)
+            if not isinstance(feats, torch.Tensor):
+                feats = feats.pooler_output
+            feats = feats.float()
+            feats = feats / feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         return feats.cpu().numpy().astype(np.float32)
 
     def embed_paths(self, paths: list[Path], batch_size: int) -> np.ndarray:
@@ -307,6 +315,8 @@ class SiglipEmbedder:
 
 
 def load_open_clip(model_name: str, pretrained: str, device: str):
+    import open_clip
+
     # "longest" letterboxes: scale so the long side fits image_size, then pad.
     # Default "shortest" center-crops tall bottles and drops cap / volume text.
     model, _, preprocess = open_clip.create_model_and_transforms(
@@ -319,7 +329,6 @@ def load_open_clip(model_name: str, pretrained: str, device: str):
     return model, preprocess
 
 
-@torch.inference_mode()
 def embed_images(
     records: list[dict],
     model,
@@ -327,18 +336,21 @@ def embed_images(
     device: str,
     batch_size: int,
 ) -> np.ndarray:
+    import torch
+
     vectors: list[np.ndarray] = []
-    for start in tqdm(range(0, len(records), batch_size), desc="Embedding"):
-        batch = records[start : start + batch_size]
-        tensors = []
-        for rec in batch:
-            image = Image.open(rec["image_path"]).convert("RGB")
-            tensors.append(preprocess(image))
-        pixel_values = torch.stack(tensors).to(device)
-        feats = model.encode_image(pixel_values)
-        feats = feats.float()
-        feats = feats / feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-        vectors.append(feats.cpu().numpy().astype(np.float32))
+    with torch.inference_mode():
+        for start in tqdm(range(0, len(records), batch_size), desc="Embedding"):
+            batch = records[start : start + batch_size]
+            tensors = []
+            for rec in batch:
+                image = Image.open(rec["image_path"]).convert("RGB")
+                tensors.append(preprocess(image))
+            pixel_values = torch.stack(tensors).to(device)
+            feats = model.encode_image(pixel_values)
+            feats = feats.float()
+            feats = feats / feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+            vectors.append(feats.cpu().numpy().astype(np.float32))
     return np.vstack(vectors)
 
 
@@ -404,6 +416,8 @@ def summarize(records: list[dict]) -> None:
 
 
 def main() -> None:
+    import torch
+
     args = parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 

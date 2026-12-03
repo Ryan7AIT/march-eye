@@ -1,0 +1,11 @@
+# VPS web-app dependencies (CPU-only — no PyTorch, YOLO, or DINOv3).
+# Use this on the VPS when GPU inference is offloaded to RunPod (GPU_WORKER_URL set).
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+httpx>=0.27
+faiss-cpu>=1.8.0
+numpy>=1.26
+scipy>=1.11.0
+opencv-python-headless>=4.8
+Pillow>=10.0

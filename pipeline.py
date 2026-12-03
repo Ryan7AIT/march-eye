@@ -1,54 +1,65 @@
 """Shelf-analysis pipeline for the web app.
 
-Loads all models once (YOLO detector + DINOv3 encoder + FAISS gallery)
-and exposes a single `analyze()` call used by the FastAPI server:
-
-    shelf photo -> detect boxes -> crop -> embed -> SKU match -> counts
+Supports two execution modes:
+  - Local mode (default when GPU_WORKER_URL is unset): loads YOLO + DINOv3 +
+    FAISS in-process on the local GPU/CPU.
+  - Remote GPU mode (when GPU_WORKER_URL is set): keeps only the lightweight
+    FAISS gallery and image I/O on the VPS, and delegates YOLO detection and
+    DINOv3 embedding to the RunPod GPU worker (`gpu_worker.py`).
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
 from PIL import Image
-from ultralytics import YOLO
 
-from embed_gallery import DinoV3Embedder, write_outputs
+from embed_gallery import write_outputs
 from recognize import (
     DEFAULT_K_SEARCH,
     DEFAULT_MARGIN,
     DEFAULT_THRESHOLD,
     build_sku_prototypes,
     decide_match,
+    gallery_matches,
     load_gallery,
     rank_skus_from_hits,
     read_gallery_metadata,
     require_gallery_match,
     search_index_hits,
 )
+from remote_gpu import RemoteGpuClient
+
+logger = logging.getLogger("shelf-pipeline")
 
 RECOGNIZED_COLOR = (76, 175, 80)   # green  (BGR-ish, converted below)
 UNKNOWN_COLOR = (0, 152, 255)      # orange
 
 
+def _env_optional(name: str) -> str | None:
+    val = os.environ.get(name, "").strip()
+    return val or None
+
+
 @dataclass
 class PipelineConfig:
-    # Testing: Ultralytics pretrained COCO weights.
-    # Switch back to the shelf detector with:
-    yolo_weights: Path = Path("runs/finetune_shelf/weights/best.pt")
-    yolo_weights: Path = Path("runs/sku110k_s/weights/best.pt")
-
-    # yolo_weights: Path = Path("yolo26s.pt")
+    yolo_weights: Path = field(
+        default_factory=lambda: Path(
+            os.environ.get("YOLO_WEIGHTS", "runs/sku110k_s/weights/best.pt")
+        )
+    )
     gallery_dir: Path = Path("gallery")
-    embedder_model: str = "runs/dinov3_ft"
+    embedder_model: str = field(
+        default_factory=lambda: os.environ.get("EMBEDDER_MODEL", "runs/dinov3_ft")
+    )
     device: str = "cuda"
     imgsz: int = 1024
     det_conf: float = 0.45
@@ -61,6 +72,11 @@ class PipelineConfig:
     results_root: Path = Path("tmp/web")
     keep_last_results: int = 10
     batch_size: int = 32
+    gpu_worker_url: str | None = field(default_factory=lambda: _env_optional("GPU_WORKER_URL"))
+    gpu_api_key: str | None = field(default_factory=lambda: _env_optional("GPU_API_KEY"))
+    gpu_worker_timeout: float = field(
+        default_factory=lambda: float(os.environ.get("GPU_WORKER_TIMEOUT", "90"))
+    )
 
 
 @dataclass
@@ -76,46 +92,114 @@ def _catalog_key(sku_id: str, packaging_type: str) -> tuple[str, str]:
 
 
 class ShelfPipeline:
-    """Holds all loaded models; thread-safe single-request inference."""
+    """Holds gallery state and either local models or a remote RunPod GPU client."""
 
-    def __init__(self, config: PipelineConfig):
+    def __init__(
+        self,
+        config: PipelineConfig,
+        *,
+        remote_client: RemoteGpuClient | None = None,
+    ):
         self.config = config
         self._lock = threading.Lock()
+        self.detector = None
+        self.embedder = None
+        self.remote_gpu: RemoteGpuClient | None = None
 
         cfg = self.config
-        if cfg.device.startswith("cuda") and not torch.cuda.is_available():
-            cfg.device = "cpu"
-        if cfg.device == "cpu":
-            torch.set_num_threads(os.cpu_count() or 4)
-
-        self.detector = YOLO(str(cfg.yolo_weights))
-        self.embedder = DinoV3Embedder(cfg.embedder_model, cfg.device)
-
         self.index, self.entries = load_gallery(cfg.gallery_dir)
-        require_gallery_match(
-            read_gallery_metadata(cfg.gallery_dir),
-            self.embedder.model_id,
-            self.embedder.canvas_width,
-            self.embedder.canvas_height,
-        )
+        meta = read_gallery_metadata(cfg.gallery_dir)
+
+        if remote_client is not None or cfg.gpu_worker_url:
+            self.mode = "remote"
+            self.remote_gpu = remote_client or RemoteGpuClient(
+                base_url=cfg.gpu_worker_url,
+                api_key=cfg.gpu_api_key,
+                timeout_s=cfg.gpu_worker_timeout,
+            )
+            canvas = meta.get("image_canvas") or {}
+            self.embedder_model_id = str(meta.get("model") or cfg.embedder_model)
+            self.canvas_width = int(canvas.get("width") or 224)
+            self.canvas_height = int(canvas.get("height") or 640)
+            logger.info(
+                "Remote GPU mode enabled (%s). Models stay off VPS; gallery=%s (%dx%d).",
+                self.remote_gpu.base_url,
+                self.embedder_model_id,
+                self.canvas_width,
+                self.canvas_height,
+            )
+        else:
+            import torch
+            from ultralytics import YOLO
+
+            from embed_gallery import DinoV3Embedder
+
+            self.mode = "local"
+            if cfg.device.startswith("cuda") and not torch.cuda.is_available():
+                cfg.device = "cpu"
+            if cfg.device == "cpu":
+                torch.set_num_threads(os.cpu_count() or 4)
+
+            self.detector = YOLO(str(cfg.yolo_weights))
+            self.embedder = DinoV3Embedder(cfg.embedder_model, cfg.device)
+            self.embedder_model_id = self.embedder.model_id
+            self.canvas_width = self.embedder.canvas_width
+            self.canvas_height = self.embedder.canvas_height
+
+            require_gallery_match(
+                meta,
+                self.embedder_model_id,
+                self.canvas_width,
+                self.canvas_height,
+            )
 
         # One representative image per (sku_id, packaging) for the UI cards.
         self.sku_catalog: dict[tuple[str, str], GalleryItem] = {}
-        for entry in self.entries:
-            key = _catalog_key(entry["sku_id"], entry["packaging_type"])
-            self.sku_catalog.setdefault(
-                key,
-                GalleryItem(
-                    sku_id=entry["sku_id"],
-                    packaging_type=entry["packaging_type"],
-                    image_path=entry["image_path"],
-                ),
-            )
+        self._rebuild_sku_catalog()
 
         self.prototypes: dict[tuple[str, str], np.ndarray] = {}
         self._rebuild_prototypes()
 
-        self._warmup()
+        if self.mode == "local":
+            self._warmup()
+
+    def close(self) -> None:
+        if self.remote_gpu is not None:
+            self.remote_gpu.close()
+
+    def check_gpu_health(self) -> dict:
+        if self.remote_gpu is None:
+            return {
+                "status": "ok",
+                "mode": "local",
+                "device": self.config.device,
+                "model_id": self.embedder_model_id,
+                "canvas": {"width": self.canvas_width, "height": self.canvas_height},
+            }
+        info = self.remote_gpu.health()
+        canvas = info.get("canvas") or {}
+        meta = {
+            "model": self.embedder_model_id,
+            "image_canvas": {"width": self.canvas_width, "height": self.canvas_height},
+        }
+        compatible = None
+        if info.get("model_id") and canvas.get("width") and canvas.get("height"):
+            compatible = gallery_matches(
+                meta,
+                str(info["model_id"]),
+                int(canvas["width"]),
+                int(canvas["height"]),
+            )
+        return {
+            **info,
+            "mode": "remote",
+            "gallery_compatible": compatible,
+        }
+
+    def _embed_pils(self, images: list[Image.Image]) -> np.ndarray:
+        if self.remote_gpu is not None:
+            return self.remote_gpu.embed_pils(images)
+        return self.embedder.embed_pils(images)
 
     def _rebuild_sku_catalog(self) -> None:
         catalog: dict[tuple[str, str], GalleryItem] = {}
@@ -153,9 +237,9 @@ class ShelfPipeline:
             self.index,
             records,
             vectors,
-            self.embedder.model_id,
-            self.embedder.canvas_width,
-            self.embedder.canvas_height,
+            self.embedder_model_id,
+            self.canvas_width,
+            self.canvas_height,
         )
         self.entries = [
             {
@@ -180,7 +264,7 @@ class ShelfPipeline:
     def search_similar(self, image: Image.Image, k_search: int | None = None) -> dict:
         """Embed one photo and return SKU ranks plus matching gallery images."""
         with self._lock:
-            vector = self.embedder.embed_pils([image])[0]
+            vector = self._embed_pils([image])[0]
             k = k_search or max(self.config.k_search, 48)
             hits = search_index_hits(vector, self.index, None, k)
             sku_ranks = rank_skus_from_hits(hits, self.entries, vector, self.prototypes)
@@ -252,7 +336,7 @@ class ShelfPipeline:
         if len(records) != len(images):
             raise ValueError("records and images must be the same length.")
         with self._lock:
-            vectors = self.embedder.embed_pils(images)
+            vectors = self._embed_pils(images)
             self.index.add(vectors)
             for rec in records:
                 self.entries.append(
@@ -328,6 +412,8 @@ class ShelfPipeline:
 
     def _warmup(self) -> None:
         """Run a dummy pass so the first user request is fast."""
+        import torch
+
         dummy = np.zeros((self.config.imgsz, self.config.imgsz, 3), dtype=np.uint8)
         self.detector.predict(source=dummy, **self._predict_kwargs())
         with torch.inference_mode():
@@ -355,36 +441,39 @@ class ShelfPipeline:
         crops_dir = out_dir / "crops"
         crops_dir.mkdir(parents=True, exist_ok=True)
 
-        # --- Stage 1: detect (boxes only) --------------------------------
-        t0 = time.perf_counter()
-        results = self.detector.predict(source=image, **self._predict_kwargs())
-        detect_ms = (time.perf_counter() - t0) * 1000
-
         detections: list[dict] = []
-        crop_paths: list[Path] = []
-        boxes = results[0].boxes
-        if boxes is not None:
-            for i, box in enumerate(boxes):
-                x1f, y1f, x2f, y2f = box.xyxy[0].tolist()
-                conf = float(box.conf[0].item())
+        if self.remote_gpu is not None:
+            # --- Remote GPU mode: detect + embed on RunPod, crop + FAISS locally ---
+            t_rpc = time.perf_counter()
+            remote_dets, remote_vectors, gpu_timings = self.remote_gpu.detect_and_embed(
+                image_bytes
+            )
+            rpc_ms = (time.perf_counter() - t_rpc) * 1000
+            detect_ms = float(gpu_timings.get("detect", rpc_ms))
 
-                x1, y1, x2, y2 = _expand_box(
-                    x1f, y1f, x2f, y2f, cfg.pad, width, height
-                )
+            t_match = time.perf_counter()
+            kept_indices: list[int] = []
+            for idx, rdet in enumerate(remote_dets):
+                x1, y1, x2, y2 = (int(v) for v in rdet["box"])
+                x1 = max(0, min(x1, width - 1))
+                y1 = max(0, min(y1, height - 1))
+                x2 = max(x1 + 1, min(x2, width))
+                y2 = max(y1 + 1, min(y2, height))
                 crop = image[y1:y2, x1:x2]
                 if crop.size == 0:
                     continue
 
-                crop_name = f"{i:04d}_{conf:.2f}.jpg"
+                det_id = int(rdet.get("id", idx))
+                conf = float(rdet.get("det_conf", 0.0))
+                crop_name = f"{det_id:04d}_{conf:.2f}.jpg"
                 crop_path = crops_dir / crop_name
                 cv2.imwrite(str(crop_path), crop)
-                # Embed the written JPEG, the same pixels test_similarity.py sees.
                 if not crop_path.is_file():
                     continue
-                crop_paths.append(crop_path)
+                kept_indices.append(idx)
                 detections.append(
                     {
-                        "id": i,
+                        "id": det_id,
                         "packaging": None,
                         "det_conf": round(conf, 3),
                         "box": [x1, y1, x2, y2],
@@ -392,12 +481,54 @@ class ShelfPipeline:
                     }
                 )
 
-        # --- Stage 2: embed + match --------------------------------------
-        t0 = time.perf_counter()
-        if crop_paths:
-            vectors = self.embedder.embed_paths(crop_paths, cfg.batch_size)
-            self._match(detections, vectors)
-        embed_ms = (time.perf_counter() - t0) * 1000
+            if detections:
+                vectors = remote_vectors[kept_indices]
+                self._match(detections, vectors)
+            embed_ms = float(gpu_timings.get("embed", 0.0)) + (
+                (time.perf_counter() - t_match) * 1000
+            )
+        else:
+            # --- Local mode: Stage 1 detect -> crop -> Stage 2 embed + match ---
+            t0 = time.perf_counter()
+            results = self.detector.predict(source=image, **self._predict_kwargs())
+            detect_ms = (time.perf_counter() - t0) * 1000
+
+            crop_paths: list[Path] = []
+            boxes = results[0].boxes
+            if boxes is not None:
+                for i, box in enumerate(boxes):
+                    x1f, y1f, x2f, y2f = box.xyxy[0].tolist()
+                    conf = float(box.conf[0].item())
+
+                    x1, y1, x2, y2 = _expand_box(
+                        x1f, y1f, x2f, y2f, cfg.pad, width, height
+                    )
+                    crop = image[y1:y2, x1:x2]
+                    if crop.size == 0:
+                        continue
+
+                    crop_name = f"{i:04d}_{conf:.2f}.jpg"
+                    crop_path = crops_dir / crop_name
+                    cv2.imwrite(str(crop_path), crop)
+                    # Embed the written JPEG, the same pixels test_similarity.py sees.
+                    if not crop_path.is_file():
+                        continue
+                    crop_paths.append(crop_path)
+                    detections.append(
+                        {
+                            "id": i,
+                            "packaging": None,
+                            "det_conf": round(conf, 3),
+                            "box": [x1, y1, x2, y2],
+                            "crop_url": f"/results/{request_id}/crops/{crop_name}",
+                        }
+                    )
+
+            t0 = time.perf_counter()
+            if crop_paths:
+                vectors = self.embedder.embed_paths(crop_paths, cfg.batch_size)
+                self._match(detections, vectors)
+            embed_ms = (time.perf_counter() - t0) * 1000
 
         # --- Aggregate ----------------------------------------------------
         gallery = {

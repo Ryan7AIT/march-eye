@@ -31,9 +31,14 @@ from pathlib import Path
 
 import faiss
 import numpy as np
-import torch
 from PIL import Image
-from tqdm import tqdm
+
+try:
+    from tqdm import tqdm
+except ImportError:  # lightweight VPS env without tqdm
+
+    def tqdm(iterable, **_kwargs):
+        return iterable
 
 from embed_gallery import (
     DINOV3_MODEL,
@@ -197,7 +202,6 @@ def build_packaging_indices(
     return out
 
 
-@torch.inference_mode()
 def embed_paths(
     paths: list[Path],
     model,
@@ -205,14 +209,17 @@ def embed_paths(
     device: str,
     batch_size: int,
 ) -> np.ndarray:
+    import torch
+
     vectors: list[np.ndarray] = []
-    for start in tqdm(range(0, len(paths), batch_size), desc="Embedding crops"):
-        batch = paths[start : start + batch_size]
-        tensors = [preprocess(Image.open(p).convert("RGB")) for p in batch]
-        pixel_values = torch.stack(tensors).to(device)
-        feats = model.encode_image(pixel_values).float()
-        feats = feats / feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-        vectors.append(feats.cpu().numpy().astype(np.float32))
+    with torch.inference_mode():
+        for start in tqdm(range(0, len(paths), batch_size), desc="Embedding crops"):
+            batch = paths[start : start + batch_size]
+            tensors = [preprocess(Image.open(p).convert("RGB")) for p in batch]
+            pixel_values = torch.stack(tensors).to(device)
+            feats = model.encode_image(pixel_values).float()
+            feats = feats / feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+            vectors.append(feats.cpu().numpy().astype(np.float32))
     return np.vstack(vectors)
 
 
@@ -495,6 +502,8 @@ def build_results(
 
 
 def main() -> None:
+    import torch
+
     args = parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 

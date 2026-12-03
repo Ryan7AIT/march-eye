@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign In &middot; Shelf Product Recognition</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+
+<body class="login-body">
+  <main class="login-wrap">
+    <section class="card login-card">
+      <div class="login-header">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          Shelf Recognition
+        </div>
+        <p class="card-sub login-sub">Sign in to access shelf analysis, catalog, and dashboard.</p>
+      </div>
+
+      <form id="login-form" class="login-form" novalidate>
+        <label class="login-field">
+          <span>Username</span>
+          <input
+            id="username"
+            name="username"
+            type="text"
+            autocomplete="username"
+            spellcheck="false"
+            required
+            autofocus
+          />
+        </label>
+
+        <label class="login-field">
+          <span>Password</span>
+          <div class="password-wrap">
+            <input
+              id="password"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required
+            />
+            <button
+              type="button"
+              id="toggle-pw"
+              class="pw-toggle"
+              aria-label="Show password"
+              aria-pressed="false"
+            >Show</button>
+          </div>
+        </label>
+
+        <label class="login-remember">
+          <input id="remember" name="remember" type="checkbox" />
+          <span>Keep me signed in for 30 days</span>
+        </label>
+
+        <p id="login-error" class="error hidden" role="alert"></p>
+
+        <button id="login-submit" type="submit" class="btn btn-primary login-submit">
+          Sign in
+        </button>
+      </form>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const form = document.getElementById("login-form");
+      const usernameInput = document.getElementById("username");
+      const passwordInput = document.getElementById("password");
+      const rememberInput = document.getElementById("remember");
+      const togglePwBtn = document.getElementById("toggle-pw");
+      const submitBtn = document.getElementById("login-submit");
+      const errorBox = document.getElementById("login-error");
+
+      function safeNext() {
+        const params = new URLSearchParams(window.location.search);
+        const raw = (params.get("next") || "").trim();
+        if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) {
+          return "/";
+        }
+        const path = raw.split("?", 1)[0];
+        if (path === "/login" || path === "/login.html") {
+          return "/";
+        }
+        return raw;
+      }
+
+      function showError(msg) {
+        errorBox.textContent = msg;
+        errorBox.classList.remove("hidden");
+      }
+
+      function hideError() {
+        errorBox.textContent = "";
+        errorBox.classList.add("hidden");
+      }
+
+      togglePwBtn.addEventListener("click", () => {
+        const show = passwordInput.type === "password";
+        passwordInput.type = show ? "text" : "password";
+        togglePwBtn.textContent = show ? "Hide" : "Show";
+        togglePwBtn.setAttribute("aria-pressed", show ? "true" : "false");
+        togglePwBtn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+      });
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        hideError();
+        const username = usernameInput.value.trim();
+        const password = passwordInput.value;
+        if (!username || !password) {
+          showError("Enter both your username and password.");
+          return;
+        }
+
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Signing in\u2026";
+        try {
+          const resp = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              username,
+              password,
+              remember: rememberInput.checked,
+            }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            throw new Error(data.detail || "Invalid username or password.");
+          }
+          window.location.replace(safeNext());
+        } catch (err) {
+          showError(err.message || "Sign in failed.");
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Sign in";
+          passwordInput.select();
+        }
+      });
+    })();
+  </script>
+</body>
+
+</html>
