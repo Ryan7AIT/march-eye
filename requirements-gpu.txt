@@ -25,6 +25,6 @@ safetensors>=0.4
 # export GPU_WORKER_URL="https://v9tqhh8e8cm613-8000.proxy.runpod.net"
 # export GPU_API_KEY= f592276da264bb0ab6801c4603d43de193673ad5aee2c7ee20c4c9e1b83793e5
 
-scp -P 18088 gpu_worker.py requirements-gpu.txt root@213.173.108.102:/workspace/worker/
+# scp -P 18088 gpu_worker.py requirements-gpu.txt root@213.173.108.102:/workspace/worker/
 
-ssh root@213.173.108.102 -p 18088 -i ~/.ssh/id_ed25519
+# ssh root@213.173.108.102 -p 18088 -i ~/.ssh/id_ed25519
