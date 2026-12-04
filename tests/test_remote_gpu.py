@@ -19,6 +19,7 @@ from PIL import Image
 
 import gpu_worker
 from embed_gallery import write_outputs
+from perf_log import PerfLogger, format_perf_line, summarize_perf
 from pipeline import PipelineConfig, ShelfPipeline
 from recognize import l2_normalize
 from remote_gpu import RemoteGpuClient, RemoteGpuError
@@ -210,6 +211,24 @@ class RemotePipelineTests(unittest.TestCase):
                 self.assertEqual(result["detections"][0]["packaging"], "bottle")
                 self.assertEqual(result["detections"][1]["status"], "unknown")
 
+                # Detailed per-stage timings present (remote GPU + VPS stages)
+                t = result["timings_ms"]
+                for key in (
+                    "decode",
+                    "gpu_rpc_total",
+                    "network",
+                    "detect",
+                    "gpu_crop",
+                    "embed",
+                    "crop_write",
+                    "faiss_match",
+                    "render_write",
+                    "pipeline_total",
+                    "recognize",
+                    "total",
+                ):
+                    self.assertIn(key, t, f"Missing timing key: {key}")
+
                 req_dir = results_dir / result["request_id"]
                 self.assertTrue((req_dir / "plain.jpg").is_file())
                 self.assertTrue((req_dir / "annotated.jpg").is_file())
@@ -218,9 +237,11 @@ class RemotePipelineTests(unittest.TestCase):
                 # Visual search
                 sim = pipe.search_similar(Image.new("RGB", (64, 64), (10, 20, 30)))
                 self.assertEqual(sim["skus"][0]["sku_id"], "ramy_orange_1l")
+                self.assertIn("faiss_search", sim["timings_ms"])
+                self.assertIn("network", sim["timings_ms"])
 
                 # Add gallery image -> updates FAISS & persists metadata on VPS
-                pipe.add_gallery_images(
+                add_t = pipe.add_gallery_images(
                     [
                         {
                             "sku_id": "ramy_orange_1l",
@@ -231,6 +252,8 @@ class RemotePipelineTests(unittest.TestCase):
                     [Image.new("RGB", (64, 64), (15, 25, 35))],
                 )
                 self.assertEqual(pipe.index.ntotal, 3)
+                self.assertIn("persist_index", add_t)
+                self.assertIn("network", add_t)
             finally:
                 pipe.close()
 
@@ -249,6 +272,76 @@ class RemotePipelineTests(unittest.TestCase):
             self.assertEqual(ctx.exception.status_code, 503)
         finally:
             client.close()
+
+
+class PerfLoggerTests(unittest.TestCase):
+    def test_record_read_and_summarize(self) -> None:
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "logs" / "perf.jsonl"
+            pl = PerfLogger(log_path)
+            pl.record(
+                {
+                    "endpoint": "analyze",
+                    "request_id": "req_1",
+                    "mode": "remote",
+                    "status": "ok",
+                    "upload_bytes": 1_500_000,
+                    "image_size": [2000, 1500],
+                    "n_detections": 20,
+                    "recognized": 18,
+                    "unknown": 2,
+                    "timings_ms": {
+                        "upload_read": 50.0,
+                        "network": 200.0,
+                        "detect": 100.0,
+                        "embed": 150.0,
+                        "faiss_match": 10.0,
+                        "request_total": 600.0,
+                    },
+                }
+            )
+            pl.record(
+                {
+                    "endpoint": "analyze",
+                    "request_id": "req_2",
+                    "mode": "remote",
+                    "status": "ok",
+                    "timings_ms": {
+                        "upload_read": 100.0,
+                        "network": 400.0,
+                        "detect": 120.0,
+                        "embed": 250.0,
+                        "faiss_match": 14.0,
+                        "request_total": 1000.0,
+                    },
+                }
+            )
+            pl.record(
+                {
+                    "endpoint": "catalog_search",
+                    "mode": "remote",
+                    "status": "error",
+                    "http_status": 503,
+                    "timings_ms": {"request_total": 30.0},
+                }
+            )
+
+            all_rows = pl.read_recent(limit=10)
+            self.assertEqual(len(all_rows), 3)
+            analyze_rows = pl.read_recent(limit=10, endpoint="analyze")
+            self.assertEqual(len(analyze_rows), 2)
+
+            summary = summarize_perf(analyze_rows)
+            self.assertEqual(summary["total_requests"], 2)
+            self.assertEqual(summary["ok"], 2)
+            self.assertEqual(summary["errors"], 0)
+            self.assertEqual(summary["stages"]["request_total"]["avg_ms"], 800.0)
+            self.assertEqual(summary["stages"]["network"]["max_ms"], 400.0)
+
+            line = format_perf_line(analyze_rows[0])
+            self.assertIn("PERF analyze", line)
+            self.assertIn("network=200ms", line)
+            self.assertIn("faiss_match=10ms", line)
 
 
 class VpsImportIsolationTests(unittest.TestCase):

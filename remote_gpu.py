@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import io
 import os
+import time
 
 import httpx
 import numpy as np
@@ -101,6 +102,7 @@ class RemoteGpuClient:
         return response.json()
 
     def detect_and_embed(self, image_bytes: bytes) -> tuple[list[dict], np.ndarray, dict]:
+        t_rpc = time.perf_counter()
         try:
             response = self._client.post(
                 "/detect-and-embed",
@@ -114,24 +116,52 @@ class RemoteGpuClient:
             raise RemoteGpuError(
                 "GPU worker unavailable (is the RunPod Pod running?)."
             ) from exc
+        rpc_total_ms = (time.perf_counter() - t_rpc) * 1000
 
         self._raise_for_response(response)
         data = response.json()
         detections = data.get("detections") or []
         dim = int(data.get("embedding_dim") or 768)
         vectors = _decode_vectors_b64(data.get("embeddings_b64", ""), len(detections), dim)
-        return detections, vectors, data.get("timings_ms") or {}
 
-    def embed_pils(self, images: list[Image.Image]) -> np.ndarray:
+        raw_t = data.get("timings_ms") or {}
+        gpu_detect = float(raw_t.get("detect", 0.0))
+        gpu_embed = float(raw_t.get("embed", 0.0))
+        gpu_crop = float(raw_t.get("crop", 0.0))
+        gpu_decode = float(raw_t.get("decode", 0.0))
+        gpu_upload_read = float(raw_t.get("upload_read", 0.0))
+        gpu_total = float(
+            raw_t.get("total", gpu_upload_read + gpu_decode + gpu_detect + gpu_crop + gpu_embed)
+        )
+        network_ms = max(0.0, rpc_total_ms - gpu_total)
+
+        timings = {
+            "gpu_rpc_total": round(rpc_total_ms, 1),
+            "network": round(network_ms, 1),
+            "gpu_total": round(gpu_total, 1),
+            "gpu_upload_read": round(gpu_upload_read, 1),
+            "gpu_decode": round(gpu_decode, 1),
+            "detect": round(gpu_detect, 1),
+            "gpu_crop": round(gpu_crop, 1),
+            "embed": round(gpu_embed, 1),
+        }
+        return detections, vectors, timings
+
+    def embed_pils_with_timings(
+        self, images: list[Image.Image]
+    ) -> tuple[np.ndarray, dict[str, float]]:
         if not images:
-            return np.zeros((0, 768), dtype=np.float32)
+            return np.zeros((0, 768), dtype=np.float32), {}
 
+        t_enc = time.perf_counter()
         files = []
         for idx, image in enumerate(images):
             buf = io.BytesIO()
             image.convert("RGB").save(buf, format="JPEG", quality=95)
             files.append(("files", (f"img_{idx}.jpg", buf.getvalue(), "image/jpeg")))
+        encode_ms = (time.perf_counter() - t_enc) * 1000
 
+        t_rpc = time.perf_counter()
         try:
             response = self._client.post("/embed", files=files)
         except httpx.TimeoutException as exc:
@@ -140,9 +170,30 @@ class RemoteGpuClient:
             raise RemoteGpuError(
                 "GPU worker unavailable (is the RunPod Pod running?)."
             ) from exc
+        rpc_total_ms = (time.perf_counter() - t_rpc) * 1000
 
         self._raise_for_response(response)
         data = response.json()
         count = int(data.get("count", len(images)))
         dim = int(data.get("embedding_dim") or 768)
-        return _decode_vectors_b64(data.get("embeddings_b64", ""), count, dim)
+        vectors = _decode_vectors_b64(data.get("embeddings_b64", ""), count, dim)
+
+        raw_t = data.get("timings_ms") or {}
+        gpu_embed = float(raw_t.get("embed", data.get("embed_ms", 0.0)))
+        gpu_decode = float(raw_t.get("decode", 0.0))
+        gpu_upload_read = float(raw_t.get("upload_read", 0.0))
+        gpu_total = float(raw_t.get("total", gpu_upload_read + gpu_decode + gpu_embed))
+        network_ms = max(0.0, rpc_total_ms - gpu_total)
+
+        timings = {
+            "client_encode": round(encode_ms, 1),
+            "gpu_rpc_total": round(rpc_total_ms, 1),
+            "network": round(network_ms, 1),
+            "gpu_total": round(gpu_total, 1),
+            "embed": round(gpu_embed, 1),
+        }
+        return vectors, timings
+
+    def embed_pils(self, images: list[Image.Image]) -> np.ndarray:
+        vectors, _ = self.embed_pils_with_timings(images)
+        return vectors

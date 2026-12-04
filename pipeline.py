@@ -196,10 +196,18 @@ class ShelfPipeline:
             "gallery_compatible": compatible,
         }
 
-    def _embed_pils(self, images: list[Image.Image]) -> np.ndarray:
+    def _embed_pils_with_timings(
+        self, images: list[Image.Image]
+    ) -> tuple[np.ndarray, dict[str, float]]:
         if self.remote_gpu is not None:
-            return self.remote_gpu.embed_pils(images)
-        return self.embedder.embed_pils(images)
+            return self.remote_gpu.embed_pils_with_timings(images)
+        t0 = time.perf_counter()
+        vectors = self.embedder.embed_pils(images)
+        return vectors, {"embed": round((time.perf_counter() - t0) * 1000, 1)}
+
+    def _embed_pils(self, images: list[Image.Image]) -> np.ndarray:
+        vectors, _ = self._embed_pils_with_timings(images)
+        return vectors
 
     def _rebuild_sku_catalog(self) -> None:
         catalog: dict[tuple[str, str], GalleryItem] = {}
@@ -264,10 +272,17 @@ class ShelfPipeline:
     def search_similar(self, image: Image.Image, k_search: int | None = None) -> dict:
         """Embed one photo and return SKU ranks plus matching gallery images."""
         with self._lock:
-            vector = self._embed_pils([image])[0]
+            t_start = time.perf_counter()
+            vectors, embed_timings = self._embed_pils_with_timings([image])
+            vector = vectors[0]
+
+            t_faiss = time.perf_counter()
             k = k_search or max(self.config.k_search, 48)
             hits = search_index_hits(vector, self.index, None, k)
             sku_ranks = rank_skus_from_hits(hits, self.entries, vector, self.prototypes)
+            faiss_ms = (time.perf_counter() - t_faiss) * 1000
+            total_ms = (time.perf_counter() - t_start) * 1000
+
             images = []
             for entry_id, score in hits:
                 entry = self.entries[entry_id]
@@ -290,6 +305,11 @@ class ShelfPipeline:
                     for row in sku_ranks
                 ],
                 "images": images,
+                "timings_ms": {
+                    **embed_timings,
+                    "faiss_search": round(faiss_ms, 1),
+                    "total": round(total_ms, 1),
+                },
             }
 
     def neighbors_of(self, sku_id: str, packaging_type: str, k: int = 8) -> list[dict]:
@@ -330,13 +350,15 @@ class ShelfPipeline:
                     break
             return out
 
-    def add_gallery_images(self, records: list[dict], images: list[Image.Image]) -> None:
+    def add_gallery_images(self, records: list[dict], images: list[Image.Image]) -> dict[str, float]:
         if not records:
-            return
+            return {}
         if len(records) != len(images):
             raise ValueError("records and images must be the same length.")
         with self._lock:
-            vectors = self._embed_pils(images)
+            t_start = time.perf_counter()
+            vectors, embed_timings = self._embed_pils_with_timings(images)
+            t_persist = time.perf_counter()
             self.index.add(vectors)
             for rec in records:
                 self.entries.append(
@@ -357,6 +379,13 @@ class ShelfPipeline:
                     ),
                 )
             self._persist_index()
+            persist_ms = (time.perf_counter() - t_persist) * 1000
+            total_ms = (time.perf_counter() - t_start) * 1000
+            return {
+                **embed_timings,
+                "persist_index": round(persist_ms, 1),
+                "total": round(total_ms, 1),
+            }
 
     def remove_gallery_paths(self, image_paths: list[str]) -> None:
         drop = set(image_paths)
@@ -430,11 +459,13 @@ class ShelfPipeline:
         cfg = self.config
         t_start = time.perf_counter()
 
+        t_decode = time.perf_counter()
         data = np.frombuffer(image_bytes, dtype=np.uint8)
         image = cv2.imdecode(data, cv2.IMREAD_COLOR)
         if image is None:
             raise ValueError("Could not decode the uploaded file as an image.")
         height, width = image.shape[:2]
+        decode_ms = (time.perf_counter() - t_decode) * 1000
 
         request_id = time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
         out_dir = cfg.results_root / request_id
@@ -442,16 +473,17 @@ class ShelfPipeline:
         crops_dir.mkdir(parents=True, exist_ok=True)
 
         detections: list[dict] = []
+        stage_timings: dict[str, float] = {"decode": round(decode_ms, 1)}
+
         if self.remote_gpu is not None:
             # --- Remote GPU mode: detect + embed on RunPod, crop + FAISS locally ---
-            t_rpc = time.perf_counter()
             remote_dets, remote_vectors, gpu_timings = self.remote_gpu.detect_and_embed(
                 image_bytes
             )
-            rpc_ms = (time.perf_counter() - t_rpc) * 1000
-            detect_ms = float(gpu_timings.get("detect", rpc_ms))
+            stage_timings.update(gpu_timings)
+            detect_ms = float(gpu_timings.get("detect", 0.0))
 
-            t_match = time.perf_counter()
+            t_crop = time.perf_counter()
             kept_indices: list[int] = []
             for idx, rdet in enumerate(remote_dets):
                 x1, y1, x2, y2 = (int(v) for v in rdet["box"])
@@ -480,19 +512,24 @@ class ShelfPipeline:
                         "crop_url": f"/results/{request_id}/crops/{crop_name}",
                     }
                 )
+            crop_write_ms = (time.perf_counter() - t_crop) * 1000
 
+            t_faiss = time.perf_counter()
             if detections:
                 vectors = remote_vectors[kept_indices]
                 self._match(detections, vectors)
-            embed_ms = float(gpu_timings.get("embed", 0.0)) + (
-                (time.perf_counter() - t_match) * 1000
-            )
+            faiss_match_ms = (time.perf_counter() - t_faiss) * 1000
+
+            stage_timings["crop_write"] = round(crop_write_ms, 1)
+            stage_timings["faiss_match"] = round(faiss_match_ms, 1)
+            recognize_ms = float(gpu_timings.get("embed", 0.0)) + faiss_match_ms
         else:
             # --- Local mode: Stage 1 detect -> crop -> Stage 2 embed + match ---
             t0 = time.perf_counter()
             results = self.detector.predict(source=image, **self._predict_kwargs())
             detect_ms = (time.perf_counter() - t0) * 1000
 
+            t_crop = time.perf_counter()
             crop_paths: list[Path] = []
             boxes = results[0].boxes
             if boxes is not None:
@@ -523,12 +560,26 @@ class ShelfPipeline:
                             "crop_url": f"/results/{request_id}/crops/{crop_name}",
                         }
                     )
+            crop_write_ms = (time.perf_counter() - t_crop) * 1000
 
-            t0 = time.perf_counter()
+            t_embed = time.perf_counter()
+            vectors = (
+                self.embedder.embed_paths(crop_paths, cfg.batch_size)
+                if crop_paths
+                else np.zeros((0, self.index.d), dtype=np.float32)
+            )
+            embed_ms = (time.perf_counter() - t_embed) * 1000
+
+            t_faiss = time.perf_counter()
             if crop_paths:
-                vectors = self.embedder.embed_paths(crop_paths, cfg.batch_size)
                 self._match(detections, vectors)
-            embed_ms = (time.perf_counter() - t0) * 1000
+            faiss_match_ms = (time.perf_counter() - t_faiss) * 1000
+
+            stage_timings["detect"] = round(detect_ms, 1)
+            stage_timings["crop_write"] = round(crop_write_ms, 1)
+            stage_timings["embed"] = round(embed_ms, 1)
+            stage_timings["faiss_match"] = round(faiss_match_ms, 1)
+            recognize_ms = embed_ms + faiss_match_ms
 
         # --- Aggregate ----------------------------------------------------
         gallery = {
@@ -547,6 +598,7 @@ class ShelfPipeline:
             else:
                 unknown_total += 1
 
+        t_render = time.perf_counter()
         plain_name = "plain.jpg"
         cv2.imwrite(str(out_dir / plain_name), image)
         annotated = _draw_annotated(image, detections)
@@ -554,7 +606,17 @@ class ShelfPipeline:
         cv2.imwrite(str(out_dir / annotated_name), annotated)
 
         self._prune_old_results(keep=request_id)
+        render_write_ms = (time.perf_counter() - t_render) * 1000
         total_ms = (time.perf_counter() - t_start) * 1000
+
+        timings_ms = {
+            **stage_timings,
+            "render_write": round(render_write_ms, 1),
+            "detect": round(detect_ms, 1),
+            "recognize": round(recognize_ms, 1),
+            "pipeline_total": round(total_ms, 1),
+            "total": round(total_ms, 1),
+        }
 
         return {
             "request_id": request_id,
@@ -583,11 +645,7 @@ class ShelfPipeline:
             ],
             "unknown_counts": {"unknown": unknown_total},
             "detections": detections,
-            "timings_ms": {
-                "detect": round(detect_ms, 1),
-                "recognize": round(embed_ms, 1),
-                "total": round(total_ms, 1),
-            },
+            "timings_ms": timings_ms,
         }
 
     # ------------------------------------------------------------------ #

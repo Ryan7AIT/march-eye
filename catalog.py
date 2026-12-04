@@ -6,6 +6,7 @@ Visual search and live FAISS updates run only when a ShelfPipeline is on app.sta
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -30,6 +31,7 @@ from enroll import (
     sanitize_sku_id,
     sku_dir_of,
 )
+from perf_log import get_perf_logger
 from remote_gpu import RemoteGpuError
 
 GALLERY_ROOT = Path("data/single_products")
@@ -154,13 +156,13 @@ def http_enroll(exc: EnrollError) -> HTTPException:
     return HTTPException(400, str(exc))
 
 
-async def sync_add(request: Request, saved: list[dict]) -> bool:
+async def sync_add(request: Request, saved: list[dict]) -> tuple[bool, dict[str, float]]:
     pipeline = pipeline_of(request)
     if pipeline is None:
-        return False
+        return False, {}
     fresh = [row for row in saved if not row.get("already_existed")]
     if not fresh:
-        return True
+        return True, {}
     from PIL import Image
 
     records = []
@@ -175,8 +177,8 @@ async def sync_add(request: Request, saved: list[dict]) -> bool:
             }
         )
         images.append(Image.open(path).convert("RGB"))
-    await anyio.to_thread.run_sync(pipeline.add_gallery_images, records, images)
-    return True
+    timings = await anyio.to_thread.run_sync(pipeline.add_gallery_images, records, images)
+    return True, timings or {}
 
 
 async def sync_remove(request: Request, image_paths: list[str]) -> bool:
@@ -307,14 +309,17 @@ async def add_images_api(
     sku_id: str,
     files: list[UploadFile] = File(...),
 ) -> dict:
+    t_req = time.perf_counter()
     if not files:
         raise HTTPException(400, "No files uploaded.")
     if len(files) > MAX_FILES_PER_REQUEST:
         raise HTTPException(400, f"Too many files (max {MAX_FILES_PER_REQUEST}).")
     saved: list[dict] = []
     errors: list[str] = []
+    total_bytes = 0
     for upload in files:
         data = await upload.read()
+        total_bytes += len(data)
         if len(data) > MAX_UPLOAD_BYTES:
             errors.append(f"{upload.filename}: file too large (max 25 MB)")
             continue
@@ -332,11 +337,28 @@ async def add_images_api(
             errors.append(f"{upload.filename}: {exc}")
     if not saved and errors:
         raise HTTPException(400, "; ".join(errors))
+    add_timings: dict[str, float] = {}
     try:
-        indexed = await sync_add(request, saved)
+        indexed, add_timings = await sync_add(request, saved)
     except RemoteGpuError as exc:
         indexed = False
         errors.append(f"Saved to disk, but live index update skipped: {exc}")
+
+    pipeline = pipeline_of(request)
+    get_perf_logger().record(
+        {
+            "endpoint": "catalog_add_images",
+            "mode": getattr(pipeline, "mode", "none") if pipeline else "none",
+            "status": "ok" if indexed or pipeline is None else "partial",
+            "http_status": 200,
+            "upload_bytes": total_bytes,
+            "n_images": len(saved),
+            "timings_ms": {
+                **add_timings,
+                "request_total": round((time.perf_counter() - t_req) * 1000, 1),
+            },
+        }
+    )
     return {
         "saved": saved,
         "errors": errors,
@@ -364,6 +386,8 @@ async def delete_image_api(
 
 @router.post("/search-image")
 async def search_image_api(request: Request, file: UploadFile = File(...)):
+    t_req = time.perf_counter()
+    perf = get_perf_logger()
     pipeline = pipeline_of(request)
     if pipeline is None:
         raise HTTPException(
@@ -371,17 +395,54 @@ async def search_image_api(request: Request, file: UploadFile = File(...)):
             "Visual search needs the main app (models loaded). Run: python -m uvicorn app:app",
         )
     data = await file.read()
+    upload_read_ms = (time.perf_counter() - t_req) * 1000
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "File too large (max 25 MB)")
+    t_dec = time.perf_counter()
     try:
         image = decode_image(data)
     except EnrollError as exc:
         raise http_enroll(exc)
+    decode_ms = (time.perf_counter() - t_dec) * 1000
 
     try:
         result = await anyio.to_thread.run_sync(pipeline.search_similar, image)
     except RemoteGpuError as exc:
+        perf.record(
+            {
+                "endpoint": "catalog_search",
+                "mode": getattr(pipeline, "mode", "unknown"),
+                "status": "error",
+                "http_status": exc.status_code,
+                "error": str(exc),
+                "upload_bytes": len(data),
+                "timings_ms": {
+                    "upload_read": round(upload_read_ms, 1),
+                    "decode": round(decode_ms, 1),
+                    "request_total": round((time.perf_counter() - t_req) * 1000, 1),
+                },
+            }
+        )
         raise HTTPException(exc.status_code, str(exc))
+
+    timings = {
+        "upload_read": round(upload_read_ms, 1),
+        "decode": round(decode_ms, 1),
+        **(result.get("timings_ms") or {}),
+        "request_total": round((time.perf_counter() - t_req) * 1000, 1),
+    }
+    perf.record(
+        {
+            "endpoint": "catalog_search",
+            "mode": getattr(pipeline, "mode", "unknown"),
+            "status": "ok",
+            "http_status": 200,
+            "upload_bytes": len(data),
+            "n_images": 1,
+            "timings_ms": timings,
+        }
+    )
+
     catalog = { (row["packaging_type"], row["sku_id"]): row for row in list_catalog_skus(GALLERY_ROOT) }
     skus = []
     for row in result["skus"]:
@@ -402,7 +463,7 @@ async def search_image_api(request: Request, file: UploadFile = File(...)):
         }
         for row in result["images"]
     ]
-    return {"skus": skus, "images": images}
+    return {"skus": skus, "images": images, "timings_ms": timings}
 
 
 @router.get("/media/{packaging}/{sku_id}/{filename}")

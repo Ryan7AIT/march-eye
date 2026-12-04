@@ -9,3 +9,18 @@ fastapi>=0.110
 uvicorn[standard]>=0.29
 python-multipart>=0.0.9
 safetensors>=0.4
+
+
+scp -P 46975 runs/sku110k_s/weights/best.pt root@213.173.105.13:/workspace/models/best.pt
+scp -P 46975 -r runs/dinov3_ft/* root@213.173.105.13:/workspace/models/dinov3_ft/
+scp -P 46975 gpu_worker.py requirements-gpu.txt root@213.173.105.13:/workspace/worker/
+
+
+
+ssh root@213.173.105.13 -p 46975 -i ~/.ssh/id_ed25519
+
+echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO4ypBiIb1zI8UFtseYwsC8vyYwvkHne1X3nlVMnY/6M shelf@ns550516" >> ~/.ssh/authorized_keys
+
+
+export GPU_WORKER_URL="https://v9tqhh8e8cm613-8000.proxy.runpod.net"
+export GPU_API_KEY= f592276da264bb0ab6801c4603d43de193673ad5aee2c7ee20c4c9e1b83793e5

@@ -10,6 +10,7 @@ Run:
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from auth import configure_auth
 from catalog import router as catalog_router
 from dashboard import router as dashboard_router
 from enroll import EnrollError, list_skus, save_crop
+from perf_log import get_perf_logger, summarize_perf
 from pipeline import PipelineConfig, ShelfPipeline
 from remote_gpu import RemoteGpuError
 from reports import router as reports_router
@@ -118,12 +120,31 @@ async def health(check_gpu: bool = Query(False)):
     return payload
 
 
+@app.get("/api/perf")
+async def perf_stats(
+    limit: int = Query(50, ge=1, le=500),
+    endpoint: str | None = Query(None),
+):
+    perf = get_perf_logger()
+    recent = perf.read_recent(limit=limit, endpoint=endpoint)
+    return {
+        "log_path": str(perf.path) if perf.path is not None else None,
+        "summary": summarize_perf(recent),
+        "recent": list(reversed(recent)),
+    }
+
+
 @app.post("/api/analyze")
 async def analyze(file: UploadFile = File(...)):
+    t_req = time.perf_counter()
+    perf = get_perf_logger()
+    mode = pipeline.mode if pipeline is not None else "unknown"
+
     if file.content_type not in ALLOWED_CONTENT_TYPES:
         raise HTTPException(415, f"Unsupported file type: {file.content_type}")
 
     contents = await file.read()
+    upload_read_ms = (time.perf_counter() - t_req) * 1000
     if len(contents) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "File too large (max 25 MB)")
     if not contents:
@@ -133,9 +154,63 @@ async def analyze(file: UploadFile = File(...)):
         # Inference is CPU- or network-bound; run in a worker thread to keep the loop free.
         result = await anyio.to_thread.run_sync(pipeline.analyze, contents)
     except RemoteGpuError as exc:
+        perf.record(
+            {
+                "endpoint": "analyze",
+                "mode": mode,
+                "status": "error",
+                "http_status": exc.status_code,
+                "error": str(exc),
+                "filename": file.filename,
+                "upload_bytes": len(contents),
+                "timings_ms": {
+                    "upload_read": round(upload_read_ms, 1),
+                    "request_total": round((time.perf_counter() - t_req) * 1000, 1),
+                },
+            }
+        )
         raise HTTPException(exc.status_code, str(exc))
     except ValueError as exc:
+        perf.record(
+            {
+                "endpoint": "analyze",
+                "mode": mode,
+                "status": "error",
+                "http_status": 400,
+                "error": str(exc),
+                "filename": file.filename,
+                "upload_bytes": len(contents),
+                "timings_ms": {
+                    "upload_read": round(upload_read_ms, 1),
+                    "request_total": round((time.perf_counter() - t_req) * 1000, 1),
+                },
+            }
+        )
         raise HTTPException(400, str(exc))
+
+    request_total_ms = (time.perf_counter() - t_req) * 1000
+    timings = result.setdefault("timings_ms", {})
+    timings["upload_read"] = round(upload_read_ms, 1)
+    timings["request_total"] = round(request_total_ms, 1)
+
+    summary = result.get("summary") or {}
+    img_info = result.get("image") or {}
+    perf.record(
+        {
+            "endpoint": "analyze",
+            "request_id": result.get("request_id"),
+            "mode": mode,
+            "status": "ok",
+            "http_status": 200,
+            "filename": file.filename,
+            "upload_bytes": len(contents),
+            "image_size": [img_info.get("width"), img_info.get("height")],
+            "n_detections": summary.get("total_detections"),
+            "recognized": summary.get("recognized"),
+            "unknown": summary.get("unknown"),
+            "timings_ms": timings,
+        }
+    )
 
     return JSONResponse(result)
 

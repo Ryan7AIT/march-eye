@@ -54,6 +54,7 @@ runs/dinov3_ft/loss.png
 dataset/
 yolo_data/
 tmp/
+logs/
 
 # Photos the app does not load at runtime
 data/*

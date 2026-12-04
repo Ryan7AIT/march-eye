@@ -199,11 +199,13 @@ class GpuEngine:
 
     def detect_and_embed(self, image_bytes: bytes) -> dict:
         with self._lock:
+            t_decode = time.perf_counter()
             data = np.frombuffer(image_bytes, dtype=np.uint8)
             image = cv2.imdecode(data, cv2.IMREAD_COLOR)
             if image is None:
                 raise ValueError("Could not decode the uploaded file as an image.")
             height, width = image.shape[:2]
+            decode_ms = (time.perf_counter() - t_decode) * 1000
 
             t0 = time.perf_counter()
             results = self.detector.predict(
@@ -218,6 +220,7 @@ class GpuEngine:
             self._sync_cuda()
             detect_ms = (time.perf_counter() - t0) * 1000
 
+            t_crop = time.perf_counter()
             detections: list[dict] = []
             crop_pils: list[Image.Image] = []
             boxes = results[0].boxes
@@ -241,6 +244,7 @@ class GpuEngine:
                             "box": [x1, y1, x2, y2],
                         }
                     )
+            crop_ms = (time.perf_counter() - t_crop) * 1000
 
             t1 = time.perf_counter()
             vectors = self.embed_pils(crop_pils)
@@ -257,19 +261,24 @@ class GpuEngine:
                 "detections": detections,
                 "embeddings_b64": encode_vectors_b64(vectors),
                 "timings_ms": {
+                    "decode": round(decode_ms, 1),
                     "detect": round(detect_ms, 1),
+                    "crop": round(crop_ms, 1),
                     "embed": round(embed_ms, 1),
                 },
             }
 
     def embed_bytes_list(self, payloads: list[bytes]) -> dict:
         with self._lock:
-            t0 = time.perf_counter()
+            t_decode = time.perf_counter()
             pils: list[Image.Image] = []
             for raw in payloads:
                 im = Image.open(io.BytesIO(raw))
                 im.load()
                 pils.append(im.convert("RGB"))
+            decode_ms = (time.perf_counter() - t_decode) * 1000
+
+            t0 = time.perf_counter()
             vectors = self.embed_pils(pils)
             self._sync_cuda()
             embed_ms = (time.perf_counter() - t0) * 1000
@@ -281,6 +290,10 @@ class GpuEngine:
                 "embedding_dim": dim,
                 "embeddings_b64": encode_vectors_b64(vectors),
                 "embed_ms": round(embed_ms, 1),
+                "timings_ms": {
+                    "decode": round(decode_ms, 1),
+                    "embed": round(embed_ms, 1),
+                },
             }
 
 
@@ -331,26 +344,48 @@ def health():
 
 @app.post("/detect-and-embed", dependencies=[Depends(verify_api_key)])
 async def detect_and_embed(file: UploadFile = File(...)):
+    t_req = time.perf_counter()
     eng = _require_engine()
     raw = await file.read()
+    upload_read_ms = (time.perf_counter() - t_req) * 1000
     if not raw:
         raise HTTPException(400, "Empty image.")
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Image too large (max 25 MB).")
     try:
-        return await anyio.to_thread.run_sync(eng.detect_and_embed, raw)
+        result = await anyio.to_thread.run_sync(eng.detect_and_embed, raw)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    total_ms = (time.perf_counter() - t_req) * 1000
+    timings = result.setdefault("timings_ms", {})
+    timings["upload_read"] = round(upload_read_ms, 1)
+    timings["total"] = round(total_ms, 1)
+    logger.info(
+        "GPU detect-and-embed size=%dB %dx%d dets=%d | total=%.0fms [read=%.0fms decode=%.0fms detect=%.0fms crop=%.0fms embed=%.0fms]",
+        len(raw),
+        result.get("width", 0),
+        result.get("height", 0),
+        len(result.get("detections") or []),
+        total_ms,
+        upload_read_ms,
+        timings.get("decode", 0.0),
+        timings.get("detect", 0.0),
+        timings.get("crop", 0.0),
+        timings.get("embed", 0.0),
+    )
+    return result
 
 
 @app.post("/embed", dependencies=[Depends(verify_api_key)])
 async def embed(files: list[UploadFile] = File(...)):
+    t_req = time.perf_counter()
     eng = _require_engine()
     if not files:
         raise HTTPException(400, "No files provided.")
     if len(files) > MAX_EMBED_FILES:
         raise HTTPException(400, f"Too many files (max {MAX_EMBED_FILES}).")
     payloads: list[bytes] = []
+    total_bytes = 0
     for upload in files:
         raw = await upload.read()
         if not raw:
@@ -358,7 +393,23 @@ async def embed(files: list[UploadFile] = File(...)):
         if len(raw) > MAX_UPLOAD_BYTES:
             raise HTTPException(413, f"File too large (max 25 MB): {upload.filename}")
         payloads.append(raw)
+        total_bytes += len(raw)
+    upload_read_ms = (time.perf_counter() - t_req) * 1000
     try:
-        return await anyio.to_thread.run_sync(eng.embed_bytes_list, payloads)
+        result = await anyio.to_thread.run_sync(eng.embed_bytes_list, payloads)
     except Exception as exc:
         raise HTTPException(400, f"Invalid image: {exc}")
+    total_ms = (time.perf_counter() - t_req) * 1000
+    timings = result.setdefault("timings_ms", {})
+    timings["upload_read"] = round(upload_read_ms, 1)
+    timings["total"] = round(total_ms, 1)
+    logger.info(
+        "GPU embed imgs=%d size=%dB | total=%.0fms [read=%.0fms decode=%.0fms embed=%.0fms]",
+        len(payloads),
+        total_bytes,
+        total_ms,
+        upload_read_ms,
+        timings.get("decode", 0.0),
+        timings.get("embed", 0.0),
+    )
+    return result
