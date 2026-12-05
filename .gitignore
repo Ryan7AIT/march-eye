@@ -49,6 +49,11 @@ runs/sku110k_s/weights/*
 !runs/dinov3_ft/**
 runs/dinov3_ft/loss.csv
 runs/dinov3_ft/loss.png
+!runs/finetune_shelf/
+runs/finetune_shelf/*
+!runs/finetune_shelf/weights/
+runs/finetune_shelf/weights/*
+!runs/finetune_shelf/weights/best.pt
 
 # Generated datasets
 dataset/
