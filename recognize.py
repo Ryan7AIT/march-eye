@@ -226,7 +226,7 @@ def embed_paths(
 DEFAULT_K_SEARCH = 32
 # Starting point from IMPROVEMENTS.md; re-sweep after cleaning data/eval.
 DEFAULT_THRESHOLD = 0.85
-DEFAULT_MARGIN = 0.02
+DEFAULT_MARGIN = 0.010
 
 # Prototype layout per SKU: <2 images -> that image, 2..5 -> mean,
 # 6..9 -> 2 k-means centers, >=10 -> 3 centers.
