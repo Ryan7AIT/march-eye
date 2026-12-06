@@ -1,1 +1,2 @@
 runs/dinov3_ft/model.safetensors filter=lfs diff=lfs merge=lfs -text
+runs/dinov3_sampler/model.safetensors filter=lfs diff=lfs merge=lfs -text

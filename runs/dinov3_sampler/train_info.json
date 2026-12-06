@@ -1,0 +1,26 @@
+{
+  "base_model": "facebook/dinov3-vitb16-pretrain-lvd1689m",
+  "steps": 600,
+  "skus_per_batch": 12,
+  "imgs_per_sku": 6,
+  "unfreeze_blocks": 4,
+  "lr": 1e-05,
+  "temperature": 0.07,
+  "loss": "supcon",
+  "margin_head": null,
+  "sampler": "catalog",
+  "sibling_mode": "both",
+  "sampler_stats": {
+    "batches": 600,
+    "size_sibling_pairs": 1478,
+    "flavor_sibling_pairs": 6767,
+    "batches_with_size_pair": 600,
+    "batches_with_flavor_pair": 600,
+    "avg_size_sibling_pairs_per_batch": 2.463,
+    "avg_flavor_sibling_pairs_per_batch": 11.278
+  },
+  "train_images": 430,
+  "train_skus": 110,
+  "final_ema_loss": 1.795378,
+  "final_batch_recall1": 0.9922
+}
