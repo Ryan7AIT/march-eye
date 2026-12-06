@@ -1,0 +1,130 @@
+/* Eval comparison. Shared cards, KPIs, and the lightbox come from style.css and dashboard.css. */
+
+.eval-page .eval-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.eval-page .eval-table th,
+.eval-page .eval-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.eval-page .eval-table th {
+  position: sticky;
+  top: 0;
+  background: #f8fafc;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.eval-page .eval-table .check-col { width: 36px; }
+.eval-page .eval-table tr.row { cursor: pointer; }
+.eval-page .eval-table tr.row:hover td { background: #f8fafc; }
+.eval-page .eval-table tr.is-selected td { background: #eff6ff; }
+.eval-page .eval-table td.metric-best { background: var(--green-bg); font-weight: 700; }
+.eval-page .eval-table tr.is-selected td.metric-best { background: #dcfce7; }
+.eval-page .eval-table td.run-cell { white-space: normal; }
+.eval-page .run-id {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.eval-page .run-sub { color: var(--text-muted); font-size: 11px; margin-top: 2px; }
+.eval-page .metric-note { font-size: 11px; font-weight: 500; color: var(--text-muted); }
+
+.eval-page .compare-empty { color: var(--text-muted); font-size: 13px; }
+.eval-page .compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 18px;
+}
+.eval-page .compare-col {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  background: #fff;
+  min-width: 0;
+}
+.eval-page .compare-col h3 {
+  font-size: 14px;
+  font-family: Consolas, "Cascadia Mono", monospace;
+  word-break: break-all;
+}
+.eval-page .compare-meta { font-size: 12px; color: var(--text-muted); margin: 4px 0 10px; }
+.eval-page .plot { margin: 0 0 12px; }
+.eval-page .plot img,
+.eval-page .val-pair img,
+.eval-page .predict-card img {
+  width: 100%;
+  height: auto;
+  display: block;
+  object-fit: contain;
+  background: #f3f4f6;
+  border-radius: 8px;
+  cursor: zoom-in;
+}
+.eval-page .plot figcaption,
+.eval-page .val-pair figcaption {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+.eval-page .val-block { margin-top: 8px; }
+.eval-page .val-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.eval-page .val-pair figure { margin: 0; min-width: 0; }
+
+.eval-page .predict-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 12px;
+}
+.eval-page .predict-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px;
+  background: #fff;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+}
+.eval-page .predict-card img {
+  height: 140px;
+  cursor: pointer;
+}
+.eval-page .predict-card:hover { border-color: var(--primary); }
+.eval-page .predict-name {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 12px;
+  font-weight: 600;
+}
+.eval-page .predict-empty {
+  height: 140px;
+  display: grid;
+  place-items: center;
+  background: #f3f4f6;
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.eval-page .lightbox-content { max-width: min(96vw, 1400px); }
+
+@media (max-width: 720px) {
+  .eval-page .val-pair { grid-template-columns: 1fr; }
+}

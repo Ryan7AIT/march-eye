@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Eval comparison</title>
+  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="dashboard.css" />
+  <link rel="stylesheet" href="eval.css" />
+</head>
+<body class="eval-page">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      Eval
+    </div>
+    <span class="brand-sub">YOLO detectors &middot; embedding runs &middot; saved plots</span>
+    <span class="topbar-spacer"></span>
+    <span id="generated" class="brand-sub"></span>
+    <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+    <nav class="topbar-nav">
+      <a class="nav-link" href="catalog.html">Catalog</a>
+      <a class="nav-link" href="dashboard.html">Data dashboard</a>
+      <a class="nav-link" href="index.html">Shelf recognition</a>
+      <span id="auth-user" class="auth-user hidden"></span>
+      <button id="logout-btn" class="btn btn-ghost btn-sm" type="button">Log out</button>
+    </nav>
+  </header>
+
+  <main class="container dash">
+    <p id="status" class="dash-status">Loading runs&hellip;</p>
+    <section id="kpis" class="kpi-grid"></section>
+
+    <section class="card">
+      <h2 class="card-title">Detectors</h2>
+      <p class="card-sub">Last training epoch from <code>results.csv</code>. Green cells are the best value in that column. Tick one or two runs to compare plots.</p>
+      <div class="table-wrap">
+        <table class="eval-table" id="detector-table">
+          <thead>
+            <tr>
+              <th class="check-col"></th>
+              <th>Run</th>
+              <th>Epochs</th>
+              <th>imgsz</th>
+              <th>Precision</th>
+              <th>Recall</th>
+              <th>mAP50</th>
+              <th>mAP50-95</th>
+              <th>Weights</th>
+            </tr>
+          </thead>
+          <tbody id="detector-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">Embedders</h2>
+      <p class="card-sub">Fine-tune checkpoints from <code>train_info.json</code>. Green cells are the lowest loss and the highest batch recall. Tick one or two to compare loss curves.</p>
+      <div class="table-wrap">
+        <table class="eval-table" id="embedder-table">
+          <thead>
+            <tr>
+              <th class="check-col"></th>
+              <th>Run</th>
+              <th>Steps</th>
+              <th>EMA loss</th>
+              <th>Batch recall@1</th>
+              <th>Train SKUs</th>
+              <th>Train images</th>
+              <th>Sampler</th>
+              <th>Loss</th>
+            </tr>
+          </thead>
+          <tbody id="embedder-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" id="compare-card">
+      <h2 class="card-title">Compare</h2>
+      <p class="card-sub">Plots saved with the run. Validation rows pair ground-truth labels with predictions. Click an image to enlarge it.</p>
+      <div id="compare" class="compare-empty">Select a detector or an embedder above.</div>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">Predict dumps <span id="predict-count" class="pill"></span></h2>
+      <p class="card-sub">Annotated shelf photo from each <code>runs/detect/predict*</code> folder. Crops are not shown.</p>
+      <div id="predicts" class="predict-grid"></div>
+    </section>
+  </main>
+
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Image preview">
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close preview">&times;</button>
+    <div class="lightbox-content">
+      <img id="lightbox-img" class="lightbox-img" alt="" />
+      <div id="lightbox-caption" class="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <script src="auth.js"></script>
+  <script src="eval.js"></script>
+</body>
+</html>

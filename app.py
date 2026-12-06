@@ -25,6 +25,7 @@ from auth import configure_auth
 from catalog import router as catalog_router
 from dashboard import router as dashboard_router
 from enroll import EnrollError, list_skus, save_crop
+from eval_runs import router as eval_router
 from perf_log import get_perf_logger, summarize_perf
 from pipeline import PipelineConfig, ShelfPipeline
 from remote_gpu import RemoteGpuError
@@ -95,9 +96,11 @@ app.add_middleware(
 
 # Data dashboard: http://127.0.0.1:8000/dashboard.html (API under /api/dashboard)
 # Catalog manager: http://127.0.0.1:8000/catalog.html (API under /api/catalog)
+# Eval comparison: http://127.0.0.1:8000/eval.html (API under /api/eval)
 # Mistake reports: API under /api/reports
 app.include_router(dashboard_router)
 app.include_router(catalog_router)
+app.include_router(eval_router)
 app.include_router(reports_router)
 
 
