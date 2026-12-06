@@ -146,7 +146,9 @@ def link_or_copy(source: Path, destination: Path) -> None:
     try:
         os.link(source, destination)
     except OSError:
-        shutil.copy2(source, destination)
+        # copyfile copies bytes only. copy2 also copies timestamps and permissions,
+        # which RunPod volumes reject with "Operation not permitted".
+        shutil.copyfile(source, destination)
 
 
 def write_split(

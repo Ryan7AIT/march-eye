@@ -28,3 +28,8 @@ safetensors>=0.4
 # scp -P 18088 gpu_worker.py requirements-gpu.txt root@213.173.108.102:/workspace/worker/
 
 # ssh root@213.173.108.102 -p 18088 -i ~/.ssh/id_ed25519
+
+
+# scp -P <PORT> fine_tune_yolo.py root@<POD_IP>:/workspace/finetune/
+# scp -P <PORT> runs\sku110k_s\weights\best.pt root@<POD_IP>:/workspace/finetune/best.pt
+# scp -P <PORT> -r dataset\images dataset\labels root@<POD_IP>:/workspace/finetune/dataset/

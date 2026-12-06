@@ -59,6 +59,7 @@ runs/finetune_shelf/*
 runs/finetune_shelf/weights/*
 !runs/finetune_shelf/weights/best.pt
 
+
 # Generated datasets
 # dataset/
 yolo_data/
