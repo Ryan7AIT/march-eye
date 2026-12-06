@@ -58,7 +58,7 @@ class PipelineConfig:
     )
     gallery_dir: Path = Path("gallery")
     embedder_model: str = field(
-        default_factory=lambda: os.environ.get("EMBEDDER_MODEL", "runs/dinov3_ft")
+        default_factory=lambda: os.environ.get("EMBEDDER_MODEL", "runs/dinov3_sampler")
     )
     device: str = "cuda"
     imgsz: int = 1024
