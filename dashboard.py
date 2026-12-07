@@ -333,7 +333,8 @@ def build_checks(k: dict, dup_counts: dict, index: dict, orphan_eval: list) -> l
 def build_overview() -> dict:
     gallery, empty = scan_sku_tree(GALLERY_ROOT)
     eval_all, eval_unknown = scan_eval()
-    gallery_keys = set(gallery)
+    # Same population as the catalog: every SKU folder, including ones with no photos yet.
+    gallery_keys = set(gallery) | set(empty)
     eval_known = {k: v for k, v in eval_all.items() if k in gallery_keys}
     orphan_eval = [
         {"sku_id": k[0], "packaging_type": k[1], "n_images": len(v)}
@@ -407,31 +408,34 @@ def build_overview() -> dict:
         )
     rows.sort(key=lambda r: (r["packaging_type"], r["sku_id"]))
 
-    counts = [r["n_images"] for r in rows if r["n_images"] > 0]
+    image_counts = [r["n_images"] for r in rows]
+    photo_counts = [c for c in image_counts if c > 0]
     by_pack = {
         pack: {
-            "skus": sum(1 for r in rows if r["packaging_type"] == pack and r["n_images"] > 0),
+            "skus": sum(1 for r in rows if r["packaging_type"] == pack),
             "images": sum(r["n_images"] for r in rows if r["packaging_type"] == pack),
             "eval_crops": sum(r["n_eval"] for r in rows if r["packaging_type"] == pack),
         }
         for pack in PACKAGING
     }
-    buckets = [("1", 1, 1), ("2", 2, 2), ("3-4", 3, 4), ("5-9", 5, 9), ("10-19", 10, 19), ("20+", 20, 10**9)]
+    buckets = [("0", 0, 0), ("1", 1, 1), ("2", 2, 2), ("3-4", 3, 4), ("5-9", 5, 9), ("10-19", 10, 19), ("20+", 20, 10**9)]
     distribution = [
-        {"label": label, "skus": sum(1 for c in counts if lo <= c <= hi)} for label, lo, hi in buckets
+        {"label": label, "skus": sum(1 for c in image_counts if lo <= c <= hi)} for label, lo, hi in buckets
     ]
-    median = float(np.median(counts)) if counts else 0.0
-    skus_with_eval = sum(1 for r in rows if r["n_images"] > 0 and r["n_eval"] > 0)
-    n_skus = len(counts)
+    # Median and imbalance describe SKUs that already have photos. Including the
+    # empty folders would make the median 0 and hide how the real photos are spread.
+    median = float(np.median(photo_counts)) if photo_counts else 0.0
+    skus_with_eval = sum(1 for r in rows if r["n_eval"] > 0)
+    n_skus = len(rows)
     kpis = {
         "n_skus": n_skus,
         "n_empty_folders": len(empty),
-        "n_images": sum(counts),
-        "images_per_sku": stats(counts),
-        "singletons": sum(1 for c in counts if c == 1),
-        "below_min": sum(1 for c in counts if c < MIN_GOOD_IMAGES),
-        "at_least_10": sum(1 for c in counts if c >= 10),
-        "imbalance_ratio": round(max(counts) / median, 1) if counts and median else None,
+        "n_images": sum(photo_counts),
+        "images_per_sku": stats(photo_counts),
+        "singletons": sum(1 for c in image_counts if c == 1),
+        "below_min": sum(1 for c in image_counts if c < MIN_GOOD_IMAGES),
+        "at_least_10": sum(1 for c in image_counts if c >= 10),
+        "imbalance_ratio": round(max(photo_counts) / median, 1) if photo_counts and median else None,
         "n_eval_known": sum(len(v) for v in eval_known.values()),
         "skus_with_eval": skus_with_eval,
         "eval_coverage": (skus_with_eval / n_skus) if n_skus else 0.0,

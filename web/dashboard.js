@@ -112,7 +112,7 @@
 
   function renderCharts(o) {
     const maxSkus = Math.max(1, ...o.distribution.map((d) => d.skus));
-    const tone = (label) => (label === "1" ? "bad" : label === "2" ? "warn" : label === "3-4" ? "" : "ok");
+    const tone = (label) => (label === "0" || label === "1" ? "bad" : label === "2" ? "warn" : label === "3-4" ? "" : "ok");
     $("dist-chart").innerHTML = o.distribution.map((d) =>
       `<div class="bar-row"><span>${esc(d.label)}</span>
         <div class="bar-track"><div class="bar-fill ${tone(d.label)}" style="width:${(d.skus / maxSkus) * 100}%"></div></div>
