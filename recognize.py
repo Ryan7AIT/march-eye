@@ -28,6 +28,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from typing import Any
 
 import faiss
 import numpy as np
@@ -277,6 +278,330 @@ def build_sku_prototypes(
         groups.setdefault((entry["sku_id"], entry["packaging_type"]), []).append(i)
     vectors = np.asarray(vectors, dtype=np.float32)
     return {key: _sku_prototype_matrix(vectors[ids]) for key, ids in groups.items()}
+
+
+def build_prototype_matrix(
+    prototypes: dict[tuple[str, str], np.ndarray],
+) -> tuple[np.ndarray, list[tuple[str, str]]]:
+    """Stack all per-SKU prototypes into one (M, D) float32 matrix for exact vectorized search."""
+    if not prototypes:
+        return np.zeros((0, 0), dtype=np.float32), []
+    rows: list[np.ndarray] = []
+    keys: list[tuple[str, str]] = []
+    for key in sorted(prototypes.keys()):
+        mat = np.asarray(prototypes[key], dtype=np.float32)
+        if mat.ndim == 1:
+            mat = mat.reshape(1, -1)
+        if len(mat) == 0:
+            continue
+        rows.append(mat)
+        keys.extend([key] * len(mat))
+    if not rows:
+        return np.zeros((0, 0), dtype=np.float32), []
+    return np.ascontiguousarray(np.vstack(rows), dtype=np.float32), keys
+
+
+def rank_skus_from_prototypes(
+    query_vectors: np.ndarray,
+    proto_matrix: np.ndarray,
+    proto_keys: list[tuple[str, str]],
+    *,
+    sku_match_paths: dict[tuple[str, str], str] | None = None,
+    top_n: int = 10,
+) -> list[list[dict]]:
+    """Score every query against ALL SKU prototypes in one vectorized matrix multiply.
+
+    Eliminates gallery-size imbalance where a single SKU with 32+ photos could fill
+    all top-k FAISS image hits and bypass the inter-product margin guard.
+    """
+    q = np.asarray(query_vectors, dtype=np.float32)
+    if q.ndim == 1:
+        q = q.reshape(1, -1)
+    if len(q) == 0 or len(proto_keys) == 0 or proto_matrix.size == 0:
+        return [[] for _ in range(len(q))]
+
+    # Exact cosine similarity against every prototype: (N_queries, M_protos)
+    scores = q @ proto_matrix.T
+
+    # Group prototype columns by unique (sku_id, packaging_type)
+    unique_keys: list[tuple[str, str]] = []
+    key_to_cols: dict[tuple[str, str], list[int]] = {}
+    for col, key in enumerate(proto_keys):
+        if key not in key_to_cols:
+            key_to_cols[key] = []
+            unique_keys.append(key)
+        key_to_cols[key].append(col)
+
+    n_skus = len(unique_keys)
+    sku_scores = np.empty((len(q), n_skus), dtype=np.float32)
+    for idx, key in enumerate(unique_keys):
+        cols = key_to_cols[key]
+        if len(cols) == 1:
+            sku_scores[:, idx] = scores[:, cols[0]]
+        else:
+            sku_scores[:, idx] = scores[:, cols].max(axis=1)
+
+    k = min(max(1, int(top_n)), n_skus)
+    out: list[list[dict]] = []
+    match_paths = sku_match_paths or {}
+    for row_scores in sku_scores:
+        order = np.argsort(-row_scores)[:k]
+        ranks = []
+        for idx in order:
+            sku_id, packaging = unique_keys[int(idx)]
+            ranks.append(
+                {
+                    "sku_id": sku_id,
+                    "packaging_type": packaging,
+                    "match_path": match_paths.get((sku_id, packaging), ""),
+                    "similarity": float(row_scores[int(idx)]),
+                }
+            )
+        out.append(ranks)
+    return out
+
+
+def deduplicate_nested_boxes(
+    detections: list[dict],
+    vectors: np.ndarray | None = None,
+    *,
+    ioa_threshold: float = 0.85,
+    max_area_ratio: float = 0.85,
+) -> tuple[list[dict], np.ndarray | None, int]:
+    """Drop smaller inner boxes nested inside a larger product box (e.g., label inside bottle).
+
+    Standard NMS uses IoU = inter/union, which misses nested boxes because union is large.
+    Using IoA = inter / min(area_a, area_b) catches label/cap double-detections cleanly.
+    """
+    n = len(detections)
+    if n < 2:
+        return detections, vectors, 0
+
+    boxes = [det["box"] for det in detections]
+    areas = [max(1, (b[2] - b[0]) * (b[3] - b[1])) for b in boxes]
+    drop: set[int] = set()
+
+    for i in range(n):
+        if i in drop:
+            continue
+        ax1, ay1, ax2, ay2 = boxes[i]
+        area_a = areas[i]
+        for j in range(i + 1, n):
+            if j in drop:
+                continue
+            bx1, by1, bx2, by2 = boxes[j]
+            ix1 = max(ax1, bx1)
+            iy1 = max(ay1, by1)
+            ix2 = min(ax2, bx2)
+            iy2 = min(ay2, by2)
+            if ix2 <= ix1 or iy2 <= iy1:
+                continue
+            inter = (ix2 - ix1) * (iy2 - iy1)
+            area_b = areas[j]
+            smaller = min(area_a, area_b)
+            larger = max(area_a, area_b)
+            if inter / float(smaller) < ioa_threshold:
+                continue
+            # Only drop when one box is meaningfully nested inside a larger box.
+            if smaller / float(larger) <= max_area_ratio:
+                if area_a < area_b:
+                    drop.add(i)
+                    break
+                drop.add(j)
+
+    if not drop:
+        return detections, vectors, 0
+
+    keep = [i for i in range(n) if i not in drop]
+    kept_dets = [detections[i] for i in keep]
+    kept_vecs = vectors[keep] if vectors is not None else None
+    return kept_dets, kept_vecs, len(drop)
+
+
+def _group_shelf_rows(detections: list[dict], vertical_overlap: float = 0.45) -> list[list[int]]:
+    """Cluster detection indices into horizontal shelf rows, sorted left-to-right."""
+    if not detections:
+        return []
+    # Sort top-to-bottom by vertical center
+    order = sorted(
+        range(len(detections)),
+        key=lambda idx: (detections[idx]["box"][1] + detections[idx]["box"][3]) * 0.5,
+    )
+    rows: list[list[int]] = []
+    row_spans: list[tuple[float, float]] = []
+
+    for idx in order:
+        y1, y2 = float(detections[idx]["box"][1]), float(detections[idx]["box"][3])
+        h = max(1.0, y2 - y1)
+        placed = False
+        for r_idx, (ry1, ry2) in enumerate(row_spans):
+            inter = max(0.0, min(y2, ry2) - max(y1, ry1))
+            denom = min(h, max(1.0, ry2 - ry1))
+            if inter / denom >= vertical_overlap:
+                rows[r_idx].append(idx)
+                # Update running average span softly
+                n_r = len(rows[r_idx])
+                row_spans[r_idx] = (
+                    (ry1 * (n_r - 1) + y1) / n_r,
+                    (ry2 * (n_r - 1) + y2) / n_r,
+                )
+                placed = True
+                break
+        if not placed:
+            rows.append([idx])
+            row_spans.append((y1, y2))
+
+    for row in rows:
+        row.sort(key=lambda idx: (detections[idx]["box"][0] + detections[idx]["box"][2]) * 0.5)
+    return rows
+
+
+def resolve_size_sibling_ties(
+    detections: list[dict],
+    sku_attrs: dict[tuple[str, str], Any],
+    *,
+    tie_margin_window: float = 0.035,
+    min_threshold: float = DEFAULT_THRESHOLD,
+) -> int:
+    """Resolve close size-sibling ties (e.g. 1.25L vs 2L same flavor) using shelf-row geometry.
+
+    Triggers ONLY when top-1 and runner_up share the same (packaging, brand, line, flavor)
+    with different `volume_ml` and narrow margin (< tie_margin_window).
+    Returns the number of detections resolved/adjusted.
+    """
+    if len(detections) < 2 or not sku_attrs:
+        return 0
+
+    rows = _group_shelf_rows(detections)
+    resolved_count = 0
+
+    def _box_h(det: dict) -> float:
+        b = det["box"]
+        return float(max(1, b[3] - b[1]))
+
+    def _candidate_pair(det: dict):
+        sim = det.get("similarity")
+        margin = det.get("margin")
+        runner_up = det.get("runner_up")
+        top_sku = det.get("sku_id")
+        top_pack = det.get("packaging") or det.get("_top_packaging")
+        if (
+            sim is None
+            or sim < min_threshold
+            or margin is None
+            or margin >= tie_margin_window
+            or not runner_up
+            or not top_sku
+            or not top_pack
+        ):
+            return None
+        ru_sku = runner_up.get("sku_id")
+        ru_pack = runner_up.get("packaging_type")
+        if not ru_sku or not ru_pack:
+            return None
+        a1 = sku_attrs.get((top_sku, top_pack))
+        a2 = sku_attrs.get((ru_sku, ru_pack))
+        if a1 is None or a2 is None:
+            return None
+        if a1.size_sibling_key != a2.size_sibling_key:
+            return None
+        if a1.volume_ml is None or a2.volume_ml is None or a1.volume_ml == a2.volume_ml:
+            return None
+        return (
+            (top_sku, top_pack, int(a1.volume_ml), float(sim), det.get("match_path") or det.get("_top_match_path")),
+            (ru_sku, ru_pack, int(a2.volume_ml), float(runner_up["similarity"]), runner_up.get("match_path")),
+        )
+
+    for row in rows:
+        if len(row) < 2:
+            continue
+        # Snapshot confident detections in this row before mutating any ties.
+        confident_by_idx: dict[int, tuple[str, str, int, float]] = {}
+        for idx in row:
+            d = detections[idx]
+            if d.get("status") != "recognized":
+                continue
+            if _candidate_pair(d) is not None:
+                continue  # Don't treat another ambiguous tie as a reference anchor.
+            attr = sku_attrs.get((d.get("sku_id"), d.get("packaging")))
+            if attr is not None and attr.volume_ml is not None:
+                confident_by_idx[idx] = (
+                    d["sku_id"],
+                    d["packaging"],
+                    int(attr.volume_ml),
+                    _box_h(d),
+                )
+
+        for pos, idx in enumerate(row):
+            det = detections[idx]
+            pair = _candidate_pair(det)
+            if pair is None:
+                continue
+            cand1, cand2 = pair
+            sibling_keys = {(cand1[0], cand1[1]): cand1, (cand2[0], cand2[1]): cand2}
+            h_curr = _box_h(det)
+            chosen = None
+            reason_tag = None
+
+            # 1) Immediate horizontal neighbor continuity + similar pixel height (±10%).
+            neighbor_votes: list[tuple[str, str]] = []
+            for n_pos in (pos - 1, pos + 1):
+                if 0 <= n_pos < len(row):
+                    n_info = confident_by_idx.get(row[n_pos])
+                    if n_info is not None and (n_info[0], n_info[1]) in sibling_keys:
+                        h_n = n_info[3]
+                        if abs(h_curr - h_n) / max(h_curr, h_n) <= 0.10:
+                            neighbor_votes.append((n_info[0], n_info[1]))
+            if neighbor_votes and len(set(neighbor_votes)) == 1:
+                chosen = sibling_keys[neighbor_votes[0]]
+                reason_tag = "row_neighbor"
+
+            # 2) Relative row pixel height against confident sibling anchors in the same row.
+            if chosen is None:
+                heights_by_key: dict[tuple[str, str], list[float]] = {}
+                for n_info in confident_by_idx.values():
+                    k = (n_info[0], n_info[1])
+                    if k in sibling_keys:
+                        heights_by_key.setdefault(k, []).append(n_info[3])
+                k1, k2 = (cand1[0], cand1[1]), (cand2[0], cand2[1])
+                if k1 in heights_by_key and k2 in heights_by_key:
+                    m1 = float(np.median(heights_by_key[k1]))
+                    m2 = float(np.median(heights_by_key[k2]))
+                    if abs(m1 - m2) / max(m1, m2) >= 0.08:
+                        chosen = cand1 if abs(h_curr - m1) <= abs(h_curr - m2) else cand2
+                        reason_tag = "row_height"
+                elif len(heights_by_key) == 1:
+                    only_k = next(iter(heights_by_key))
+                    other_k = k2 if only_k == k1 else k1
+                    ref_h = float(np.median(heights_by_key[only_k]))
+                    ref_vol = sibling_keys[only_k][2]
+                    other_vol = sibling_keys[other_k][2]
+                    ratio = h_curr / ref_h
+                    if other_vol > ref_vol and ratio >= 1.12:
+                        chosen = sibling_keys[other_k]
+                        reason_tag = "row_height"
+                    elif other_vol < ref_vol and ratio <= 0.88:
+                        chosen = sibling_keys[other_k]
+                        reason_tag = "row_height"
+
+            if chosen is not None:
+                other = cand2 if chosen is cand1 else cand1
+                det["sku_id"] = chosen[0]
+                det["packaging"] = chosen[1]
+                det["similarity"] = round(chosen[3], 4)
+                det["match_path"] = chosen[4]
+                det["status"] = "recognized"
+                det["reason"] = None
+                det["tie_breaker"] = reason_tag
+                det["runner_up"] = {
+                    "sku_id": other[0],
+                    "packaging_type": other[1],
+                    "match_path": other[4],
+                    "similarity": round(other[3], 4),
+                }
+                resolved_count += 1
+
+    return resolved_count
 
 
 def rank_skus_from_hits(

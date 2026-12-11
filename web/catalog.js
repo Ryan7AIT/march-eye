@@ -94,12 +94,14 @@
     const idx = state.index || {};
     const needTone = s.n_need_photos ? "warn" : "ok";
     const idxTone = !idx.exists || idx.stale ? "warn" : "ok";
-    const idxValue = !idx.exists ? "Missing" : idx.stale ? "Stale" : "Live";
+    const idxValue = !idx.exists ? "Missing" : idx.stale ? "Pending" : "Live";
     const idxSub = !idx.exists
       ? "run embed_gallery.py"
-      : idx.stale
-        ? `${idx.new_on_disk} new, ${idx.missing_on_disk} removed`
-        : `${idx.num_vectors || 0} vectors`;
+      : idx.pending_embed
+        ? `${idx.num_vectors || 0} indexed · ${idx.pending_embed} pending`
+        : idx.stale
+          ? `${idx.new_on_disk || 0} new, ${idx.missing_on_disk || 0} removed`
+          : `${idx.num_vectors || 0} vectors${idx.version ? ` · v${idx.version}` : ""}`;
     $("summary-row").innerHTML = [
       [`${s.n_skus}`, "SKUs", "in the gallery", ""],
       [`${s.n_images}`, "Photos", PACKS.map((p) => `${p} ${s.by_packaging?.[p]?.images || 0}`).join(" · "), ""],
@@ -184,17 +186,19 @@
     body.innerHTML = `
       <div class="detail-head">
         <div>
-          <h2 class="card-title">${esc(d.sku_id)}</h2>
-          <p class="card-sub">${esc(d.packaging_type)} · ${d.n_images} photo${d.n_images === 1 ? "" : "s"} ${flagsHtml(d.flags)}</p>
+          <h2 class="card-title">${esc(d.display_name || d.sku_id)}</h2>
+          <p class="card-sub">${esc(d.packaging_type)} · slug <code>${esc(d.sku_id)}</code>${d.external_id ? ` · API ID <code>${esc(d.external_id)}</code>` : ""} · ${d.n_images} photo${d.n_images === 1 ? "" : "s"} ${flagsHtml(d.flags)}</p>
         </div>
       </div>
       <div class="detail-actions">
         ${canAddQuery ? `<button type="button" class="btn btn-primary btn-sm" id="add-query-btn">Add search photo to this SKU</button>` : ""}
-        <button type="button" class="btn btn-ghost btn-sm" id="rename-toggle">Rename / move</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="rename-toggle">Edit / rename</button>
         <button type="button" class="btn btn-danger btn-sm" id="delete-sku-btn">Delete SKU</button>
       </div>
       <div id="rename-row" class="detail-rename hidden">
-        <input id="rename-id" value="${esc(d.sku_id)}" />
+        <input id="rename-ext-id" placeholder="External API ID / barcode" value="${esc(d.external_id || "")}" title="Stable external API ID / barcode" />
+        <input id="rename-display-name" placeholder="Display name" value="${esc(d.display_name || "")}" title="Human-readable product name" />
+        <input id="rename-id" value="${esc(d.sku_id)}" title="Folder slug" />
         <select id="rename-pack">${PACKS.map((p) => `<option value="${p}" ${p === d.packaging_type ? "selected" : ""}>${p}</option>`).join("")}</select>
         <button type="button" class="btn btn-primary btn-sm" id="rename-save">Save</button>
       </div>
@@ -419,7 +423,12 @@
           {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ sku_id: $("rename-id").value, packaging_type: $("rename-pack").value }),
+            body: JSON.stringify({
+              sku_id: $("rename-id").value,
+              packaging_type: $("rename-pack").value,
+              external_id: $("rename-ext-id")?.value || null,
+              display_name: $("rename-display-name")?.value || null,
+            }),
           }
         );
         await loadList(true);

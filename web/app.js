@@ -902,7 +902,8 @@ async function saveDirtyCorrections() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           request_id: lastRequestId,
-          crop_name: cropNameFromUrl(det.crop_url),
+          det_id: det.id,
+          crop_name: det.crop_name || cropNameFromUrl(det.crop_url),
           sku_id: sku,
           packaging_type: pack,
         }),
@@ -936,7 +937,7 @@ async function saveDirtyCorrections() {
   } else if (failed) {
     showSaveStatus(`Could not save ${failed} crop${failed === 1 ? "" : "s"}.`, true);
   } else {
-    showSaveStatus(`Saved ${saved} crop${saved === 1 ? "" : "s"} to gallery folders.`);
+    showSaveStatus(`Saved ${saved} crop${saved === 1 ? "" : "s"} and updated live gallery.`);
   }
 }
 
@@ -1091,7 +1092,7 @@ async function submitReport() {
     body.summary = originalSummary();
   } else if (reportTarget.det) {
     const det = reportTarget.det;
-    body.crop_name = cropNameFromUrl(det.crop_url);
+    body.crop_name = det.crop_name || cropNameFromUrl(det.crop_url);
     body.crop_id = det.id;
     body.predicted = originalPrediction(det);
     body.expected_sku = reportExpectedEl.value.trim() || null;

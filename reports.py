@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -238,6 +238,9 @@ def create_report(
     results_root: Path,
     reports_root: Path,
     payload: dict,
+    app_db=None,
+    storage=None,
+    cropper=None,
 ) -> dict:
     kind = payload.get("kind")
     if kind not in ("shelf", "crop"):
@@ -253,34 +256,72 @@ def create_report(
         raise ReportError("Please write a reason.")
 
     request_id = _safe_request_id(payload.get("request_id") or "")
-    result_dir = _result_dir(results_root, request_id)
-    shelf_src = result_dir / "plain.jpg"
-    if not shelf_src.is_file():
-        raise ReportError("Shelf photo is no longer on disk. Analyze it again.")
 
+    # Prefer DB + object storage (Phase 1); fall back to legacy tmp/web directory.
+    scan = app_db.get_scan(request_id, include_detections=False) if (app_db is not None and storage is not None) else None
+    shelf_bytes: bytes | None = None
+    crop_bytes: bytes | None = None
+    shelf_src: Path | None = None
+    annotated_src: Path | None = None
+    crop_src: Path | None = None
     crop_name = None
-    crop_src = None
-    if kind == "crop":
-        raw_name = (payload.get("crop_name") or "").strip()
-        if not raw_name:
-            raise ReportError("crop_name is required for crop reports.")
+
+    if scan is not None:
         try:
-            crop_src = resolve_crop(results_root, request_id, raw_name)
-        except EnrollError as exc:
-            raise ReportError(str(exc)) from exc
-        crop_name = crop_src.name
+            shelf_bytes = storage.get_bytes(scan["image_key"])
+        except Exception as exc:
+            raise ReportError("Shelf photo is no longer available in storage.") from exc
+        if kind == "crop":
+            det_id = payload.get("crop_id")
+            raw_name = (payload.get("crop_name") or "").strip()
+            if det_id is None and raw_name:
+                if raw_name.isdigit():
+                    det_id = int(raw_name)
+                elif "_" in raw_name and raw_name.split("_", 1)[0].isdigit():
+                    det_id = int(raw_name.split("_", 1)[0])
+            if det_id is None:
+                raise ReportError("crop_id or crop_name is required for crop reports.")
+            det_row = app_db.get_scan_detection(request_id, int(det_id))
+            if det_row is None:
+                raise ReportError("Crop not found.")
+            if cropper is None:
+                from storage import OnDemandCropper
+
+                cropper = OnDemandCropper()
+            crop_bytes = cropper.slice_crop_jpeg(storage, scan["image_key"], det_row["box"])
+            crop_name = raw_name or f"{int(det_id):04d}_{det_row['det_conf']:.2f}.jpg"
+    else:
+        result_dir = _result_dir(results_root, request_id)
+        shelf_src = result_dir / "plain.jpg"
+        if not shelf_src.is_file():
+            raise ReportError("Shelf photo is no longer on disk. Analyze it again.")
+        annotated_src = result_dir / "annotated.jpg"
+        if kind == "crop":
+            raw_name = (payload.get("crop_name") or "").strip()
+            if not raw_name:
+                raise ReportError("crop_name is required for crop reports.")
+            try:
+                crop_src = resolve_crop(results_root, request_id, raw_name)
+            except EnrollError as exc:
+                raise ReportError(str(exc)) from exc
+            crop_name = crop_src.name
 
     report_id = time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
     dest = reports_root / report_id
     dest.mkdir(parents=True, exist_ok=True)
 
     files: dict[str, str] = {}
-    if _copy_if_exists(shelf_src, dest / "shelf.jpg"):
+    if shelf_bytes is not None:
+        (dest / "shelf.jpg").write_bytes(shelf_bytes)
         files["shelf"] = "shelf.jpg"
-    annotated_src = result_dir / "annotated.jpg"
-    if _copy_if_exists(annotated_src, dest / "annotated.jpg"):
+    elif shelf_src is not None and _copy_if_exists(shelf_src, dest / "shelf.jpg"):
+        files["shelf"] = "shelf.jpg"
+    if annotated_src is not None and _copy_if_exists(annotated_src, dest / "annotated.jpg"):
         files["annotated"] = "annotated.jpg"
-    if crop_src is not None:
+    if crop_bytes is not None:
+        (dest / "crop.jpg").write_bytes(crop_bytes)
+        files["crop"] = "crop.jpg"
+    elif crop_src is not None:
         if not _copy_if_exists(crop_src, dest / "crop.jpg"):
             raise ReportError("Could not copy the crop image.")
         files["crop"] = "crop.jpg"
@@ -401,12 +442,15 @@ def list_api(
 
 @router.post("")
 @router.post("/")
-def create_api(body: CreateReportBody) -> dict:
+def create_api(request: Request, body: CreateReportBody) -> dict:
     try:
         return create_report(
             results_root=RESULTS_ROOT,
             reports_root=REPORTS_ROOT,
             payload=body.model_dump(),
+            app_db=getattr(request.app.state, "db", None),
+            storage=getattr(request.app.state, "storage", None),
+            cropper=getattr(request.app.state, "cropper", None),
         )
     except ReportError as exc:
         raise _http_error(exc) from exc

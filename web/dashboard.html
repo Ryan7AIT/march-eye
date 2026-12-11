@@ -31,6 +31,17 @@
 
     <section id="kpis" class="kpi-grid"></section>
 
+    <section class="card" id="bench-card">
+      <div class="card-title-row">
+        <h2 class="card-title">Embedder benchmark <span id="bench-winner" class="pill"></span></h2>
+      </div>
+      <p id="bench-sub" class="card-sub">
+        Held-out shelf crops scored with the same matcher the app uses. Loaded from the latest saved run.
+      </p>
+      <p id="bench-status" class="dash-status hidden"></p>
+      <div id="bench-body"></div>
+    </section>
+
     <section class="card" id="reports-card">
       <div class="card-title-row">
         <h2 class="card-title">Mistake reports <span id="report-count" class="pill"></span></h2>

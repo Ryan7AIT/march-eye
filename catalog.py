@@ -1,7 +1,7 @@
-"""SKU catalog manager: list, create, rename, add/delete images, visual search.
+"""SKU catalog manager: list, create, rename, edit external_id/display_name, add/delete images, visual search.
 
-Mounted in the main app (models loaded) and the standalone dashboard (disk only).
-Visual search and live FAISS updates run only when a ShelfPipeline is on app.state.
+Mounted in the main app (DB + models/remote GPU) and the standalone dashboard (disk/DB).
+Visual search and live gallery updates run when a ShelfPipeline is on app.state.
 """
 
 from __future__ import annotations
@@ -13,8 +13,10 @@ from urllib.parse import quote
 import anyio
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
+from db import DbError
 from enroll import (
     IMAGE_EXTENSIONS,
     PACKAGING_CLASSES,
@@ -33,11 +35,18 @@ from enroll import (
 )
 from perf_log import get_perf_logger
 from remote_gpu import RemoteGpuError
+from upload_utils import (
+    MAX_BATCH_UPLOAD_BYTES,
+    MAX_UPLOAD_BYTES,
+    configure_image_safety,
+    read_upload_bounded,
+)
+
+configure_image_safety()
 
 GALLERY_ROOT = Path("data/single_products")
 GALLERY_DIR = Path("gallery")
 MIN_GOOD_IMAGES = 3
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_FILES_PER_REQUEST = 30
 
 router = APIRouter(prefix="/api/catalog", tags=["catalog"])
@@ -46,15 +55,23 @@ router = APIRouter(prefix="/api/catalog", tags=["catalog"])
 class CreateSkuBody(BaseModel):
     sku_id: str = Field(..., min_length=1)
     packaging_type: str = Field(..., min_length=1)
+    external_id: str | None = Field(None, max_length=120)
+    display_name: str | None = Field(None, max_length=160)
 
 
 class PatchSkuBody(BaseModel):
     sku_id: str | None = None
     packaging_type: str | None = None
+    external_id: str | None = Field(None, max_length=120)
+    display_name: str | None = Field(None, max_length=160)
 
 
 def pipeline_of(request: Request):
     return getattr(request.app.state, "pipeline", None)
+
+
+def db_of(request: Request):
+    return getattr(request.app.state, "db", None)
 
 
 def media_url(packaging: str, sku_id: str, filename: str) -> str:
@@ -74,8 +91,6 @@ def url_from_entry_path(image_path: str | None) -> str | None:
 def image_info(path: Path, packaging: str, sku_id: str) -> dict:
     width = height = 0
     try:
-        from PIL import Image
-
         with Image.open(path) as image:
             width, height = image.size
     except Exception:
@@ -100,7 +115,9 @@ def flags_for(n_images: int) -> list[str]:
     return []
 
 
-def index_status(gallery_root: Path) -> dict:
+def index_status(gallery_root: Path, app_db=None) -> dict:
+    if app_db is not None:
+        return app_db.gallery_index_stats()
     meta_path = GALLERY_DIR / "metadata.json"
     index_path = GALLERY_DIR / "faiss.index"
     if not meta_path.is_file() or not index_path.is_file():
@@ -131,7 +148,12 @@ def index_status(gallery_root: Path) -> dict:
     }
 
 
-def list_catalog_skus(gallery_root: Path) -> list[dict]:
+def list_catalog_skus(gallery_root: Path, app_db=None) -> list[dict]:
+    db_map: dict[tuple[str, str], dict] = {}
+    if app_db is not None:
+        for row in app_db.list_skus():
+            db_map[(row["packaging_type"], row["sku_id"])] = row
+
     rows: list[dict] = []
     for packaging in PACKAGING_CLASSES:
         class_dir = gallery_root / packaging
@@ -140,10 +162,14 @@ def list_catalog_skus(gallery_root: Path) -> list[dict]:
         for sku_dir in sorted(p for p in class_dir.iterdir() if p.is_dir()):
             images = list_sku_images(sku_dir)
             thumb = images[0] if images else None
+            db_info = db_map.get((packaging, sku_dir.name))
             rows.append(
                 {
                     "sku_id": sku_dir.name,
                     "packaging_type": packaging,
+                    "external_id": db_info.get("external_id") if db_info else None,
+                    "display_name": db_info.get("display_name") if db_info else None,
+                    "pending_embed": db_info.get("pending_images", 0) if db_info else 0,
                     "n_images": len(images),
                     "thumb_url": media_url(packaging, sku_dir.name, thumb.name) if thumb else None,
                     "flags": flags_for(len(images)),
@@ -152,61 +178,102 @@ def list_catalog_skus(gallery_root: Path) -> list[dict]:
     return rows
 
 
-def http_enroll(exc: EnrollError) -> HTTPException:
+def http_enroll(exc: Exception) -> HTTPException:
     return HTTPException(400, str(exc))
 
 
 async def sync_add(request: Request, saved: list[dict]) -> tuple[bool, dict[str, float]]:
     pipeline = pipeline_of(request)
-    if pipeline is None:
-        return False, {}
+    app_db = db_of(request)
     fresh = [row for row in saved if not row.get("already_existed")]
     if not fresh:
-        return True, {}
-    from PIL import Image
+        return (pipeline is not None), {}
 
-    records = []
+    records = [
+        {
+            "sku_id": row["sku_id"],
+            "packaging_type": row["packaging_type"],
+            "image_path": row["image_path"],
+            "filename": row.get("filename"),
+        }
+        for row in fresh
+    ]
+    if pipeline is None:
+        if app_db is not None:
+            app_db.upsert_gallery_images(records, None, status="pending_embed")
+        return False, {}
+
     images = []
     for row in fresh:
         path = GALLERY_ROOT / row["path"]
-        records.append(
-            {
-                "sku_id": row["sku_id"],
-                "packaging_type": row["packaging_type"],
-                "image_path": row["image_path"],
-            }
-        )
-        images.append(Image.open(path).convert("RGB"))
-    timings = await anyio.to_thread.run_sync(pipeline.add_gallery_images, records, images)
-    return True, timings or {}
+        with Image.open(path) as im:
+            images.append(ImageOps.exif_transpose(im).convert("RGB"))
+    try:
+        timings = await anyio.to_thread.run_sync(pipeline.add_gallery_images, records, images)
+        return True, timings or {}
+    except RemoteGpuError:
+        pipeline.record_pending_gallery_images(records)
+        raise
 
 
 async def sync_remove(request: Request, image_paths: list[str]) -> bool:
     pipeline = pipeline_of(request)
-    if pipeline is None or not image_paths:
-        return pipeline is not None
-    await anyio.to_thread.run_sync(pipeline.remove_gallery_paths, image_paths)
-    return True
+    app_db = db_of(request)
+    if not image_paths:
+        return pipeline is not None or app_db is not None
+    if pipeline is not None:
+        await anyio.to_thread.run_sync(pipeline.remove_gallery_paths, image_paths)
+        return True
+    if app_db is not None:
+        await anyio.to_thread.run_sync(app_db.remove_gallery_paths, image_paths)
+        return True
+    return False
 
 
-async def sync_rename(request: Request, result: dict) -> bool:
+async def sync_rename(
+    request: Request,
+    result: dict,
+    *,
+    external_id: str | None = None,
+    display_name: str | None = None,
+) -> bool:
     pipeline = pipeline_of(request)
-    if pipeline is None or not result.get("moved"):
-        return pipeline is not None
-    await anyio.to_thread.run_sync(
-        pipeline.rename_gallery_sku,
-        result["from_sku_id"],
-        result["from_packaging_type"],
-        result["sku_id"],
-        result["packaging_type"],
-        result["path_map"],
-    )
-    return True
+    app_db = db_of(request)
+    if not result.get("moved"):
+        return pipeline is not None or app_db is not None
+    if pipeline is not None:
+        await anyio.to_thread.run_sync(
+            lambda: pipeline.rename_gallery_sku(
+                result["from_sku_id"],
+                result["from_packaging_type"],
+                result["sku_id"],
+                result["packaging_type"],
+                result["path_map"],
+                external_id=external_id,
+                display_name=display_name,
+            )
+        )
+        return True
+    if app_db is not None:
+        await anyio.to_thread.run_sync(
+            lambda: app_db.rename_sku(
+                result["from_sku_id"],
+                result["from_packaging_type"],
+                result["sku_id"],
+                result["packaging_type"],
+                result["path_map"],
+                external_id=external_id,
+                display_name=display_name,
+            )
+        )
+        return True
+    return False
 
 
 @router.get("/skus")
 def list_skus_api(request: Request) -> dict:
-    rows = list_catalog_skus(GALLERY_ROOT)
+    app_db = db_of(request)
+    rows = list_catalog_skus(GALLERY_ROOT, app_db=app_db)
     n_images = sum(row["n_images"] for row in rows)
     return {
         "skus": rows,
@@ -224,17 +291,31 @@ def list_skus_api(request: Request) -> dict:
                 for pack in PACKAGING_CLASSES
             },
         },
-        "index": index_status(GALLERY_ROOT),
+        "index": index_status(GALLERY_ROOT, app_db=app_db),
         "visual_search": pipeline_of(request) is not None,
     }
 
 
 @router.post("/skus")
-def create_sku_api(body: CreateSkuBody) -> dict:
+def create_sku_api(request: Request, body: CreateSkuBody) -> dict:
     try:
-        return create_sku(GALLERY_ROOT, body.sku_id, body.packaging_type)
+        created = create_sku(GALLERY_ROOT, body.sku_id, body.packaging_type)
     except EnrollError as exc:
         raise http_enroll(exc)
+    app_db = db_of(request)
+    if app_db is not None:
+        try:
+            row = app_db.ensure_sku(
+                created["sku_id"],
+                created["packaging_type"],
+                external_id=body.external_id,
+                display_name=body.display_name,
+            )
+            created["external_id"] = row["external_id"]
+            created["display_name"] = row["display_name"]
+        except DbError as exc:
+            raise http_enroll(exc)
+    return created
 
 
 @router.get("/skus/{packaging}/{sku_id}")
@@ -258,9 +339,13 @@ def sku_detail(request: Request, packaging: str, sku_id: str) -> dict:
             }
             for row in pipeline.neighbors_of(sku_id, packaging)
         ]
+    app_db = db_of(request)
+    db_sku = app_db.ensure_sku(sku_id, packaging) if app_db is not None else None
     return {
         "sku_id": sku_id,
         "packaging_type": packaging,
+        "external_id": db_sku["external_id"] if db_sku else None,
+        "display_name": db_sku["display_name"] if db_sku else None,
         "n_images": len(images),
         "flags": flags_for(len(images)),
         "images": images,
@@ -281,7 +366,41 @@ async def patch_sku(request: Request, packaging: str, sku_id: str, body: PatchSk
         )
     except EnrollError as exc:
         raise http_enroll(exc)
-    indexed = await sync_rename(request, result)
+
+    app_db = db_of(request)
+    pipeline = pipeline_of(request)
+    try:
+        if result.get("moved"):
+            indexed = await sync_rename(
+                request,
+                result,
+                external_id=body.external_id,
+                display_name=body.display_name,
+            )
+            if app_db is not None:
+                updated = app_db.get_sku(result["sku_id"], result["packaging_type"])
+                if updated is not None:
+                    result["external_id"] = updated["external_id"]
+                    result["display_name"] = updated["display_name"]
+        else:
+            indexed = pipeline is not None or app_db is not None
+            if app_db is not None and (body.external_id is not None or body.display_name is not None):
+                app_db.ensure_sku(result["sku_id"], result["packaging_type"])
+                updated = await anyio.to_thread.run_sync(
+                    lambda: app_db.update_sku_metadata(
+                        result["sku_id"],
+                        result["packaging_type"],
+                        external_id=body.external_id,
+                        display_name=body.display_name,
+                    )
+                )
+                result["external_id"] = updated["external_id"]
+                result["display_name"] = updated["display_name"]
+                if pipeline is not None:
+                    await anyio.to_thread.run_sync(pipeline.refresh_snapshot)
+    except DbError as exc:
+        raise http_enroll(exc)
+
     result["indexed"] = indexed
     return result
 
@@ -298,6 +417,12 @@ async def delete_sku_api(
     except EnrollError as exc:
         raise http_enroll(exc)
     indexed = await sync_remove(request, result["removed_images"])
+    app_db = db_of(request)
+    if app_db is not None:
+        await anyio.to_thread.run_sync(app_db.delete_sku, result["sku_id"], result["packaging_type"])
+        pipeline = pipeline_of(request)
+        if pipeline is not None:
+            await anyio.to_thread.run_sync(pipeline.refresh_snapshot)
     result["indexed"] = indexed
     return result
 
@@ -318,11 +443,21 @@ async def add_images_api(
     errors: list[str] = []
     total_bytes = 0
     for upload in files:
-        data = await upload.read()
+        remaining = MAX_BATCH_UPLOAD_BYTES - total_bytes
+        if remaining <= 0:
+            raise HTTPException(413, "Total batch upload exceeds 100 MB limit.")
+        try:
+            data = await read_upload_bounded(
+                upload,
+                max_bytes=min(MAX_UPLOAD_BYTES, remaining),
+                allow_empty=True,
+            )
+        except HTTPException as exc:
+            if exc.status_code == 413:
+                errors.append(f"{upload.filename}: file too large (max 25 MB)")
+                continue
+            raise
         total_bytes += len(data)
-        if len(data) > MAX_UPLOAD_BYTES:
-            errors.append(f"{upload.filename}: file too large (max 25 MB)")
-            continue
         try:
             saved.append(
                 add_image_bytes(
@@ -342,7 +477,7 @@ async def add_images_api(
         indexed, add_timings = await sync_add(request, saved)
     except RemoteGpuError as exc:
         indexed = False
-        errors.append(f"Saved to disk, but live index update skipped: {exc}")
+        errors.append(f"Saved to disk & queued as pending_embed (GPU worker unavailable): {exc}")
 
     pipeline = pipeline_of(request)
     get_perf_logger().record(
@@ -366,6 +501,18 @@ async def add_images_api(
         "sku_id": saved[0]["sku_id"] if saved else sanitize_sku_id(sku_id),
         "packaging_type": saved[0]["packaging_type"] if saved else packaging,
     }
+
+
+@router.post("/reconcile")
+async def reconcile_pending_api(request: Request) -> dict:
+    """Retry embedding any gallery images queued with status='pending_embed'."""
+    pipeline = pipeline_of(request)
+    if pipeline is None:
+        raise HTTPException(503, "Pipeline is not loaded.")
+    try:
+        return await anyio.to_thread.run_sync(pipeline.reconcile_pending_embeddings)
+    except RemoteGpuError as exc:
+        raise HTTPException(exc.status_code, str(exc))
 
 
 @router.delete("/skus/{packaging}/{sku_id}/images/{filename}")
@@ -394,10 +541,8 @@ async def search_image_api(request: Request, file: UploadFile = File(...)):
             503,
             "Visual search needs the main app (models loaded). Run: python -m uvicorn app:app",
         )
-    data = await file.read()
+    data = await read_upload_bounded(file, max_bytes=MAX_UPLOAD_BYTES)
     upload_read_ms = (time.perf_counter() - t_req) * 1000
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, "File too large (max 25 MB)")
     t_dec = time.perf_counter()
     try:
         image = decode_image(data)
@@ -443,13 +588,16 @@ async def search_image_api(request: Request, file: UploadFile = File(...)):
         }
     )
 
-    catalog = { (row["packaging_type"], row["sku_id"]): row for row in list_catalog_skus(GALLERY_ROOT) }
+    app_db = db_of(request)
+    catalog = {(row["packaging_type"], row["sku_id"]): row for row in list_catalog_skus(GALLERY_ROOT, app_db=app_db)}
     skus = []
     for row in result["skus"]:
         info = catalog.get((row["packaging_type"], row["sku_id"]), {})
         skus.append(
             {
                 **row,
+                "external_id": info.get("external_id"),
+                "display_name": info.get("display_name"),
                 "n_images": info.get("n_images"),
                 "thumb_url": info.get("thumb_url") or url_from_entry_path(row.get("match_path")),
                 "image_url": url_from_entry_path(row.get("match_path")),

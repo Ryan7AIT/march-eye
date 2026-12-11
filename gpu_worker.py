@@ -37,14 +37,38 @@ import anyio
 import cv2
 import numpy as np
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
-from PIL import Image
+from PIL import Image, ImageOps
 
 logger = logging.getLogger("gpu-worker")
 
 CANVAS_W_TARGET = 224
 CANVAS_H_TARGET = 644
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_BATCH_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_EMBED_FILES = 64
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+# Prevent Pillow decompression bombs while permitting high-resolution phone photos (~40 MP).
+Image.MAX_IMAGE_PIXELS = 40_000_000
+
+
+async def _read_upload_bounded(
+    upload: UploadFile,
+    max_bytes: int = MAX_UPLOAD_BYTES,
+    label: str | None = None,
+) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            suffix = f": {label}" if label else ""
+            raise HTTPException(413, f"File too large (max {max_bytes // (1024 * 1024)} MB){suffix}")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _env_str(name: str, default: str) -> str:
@@ -105,8 +129,8 @@ class GpuEngine:
         self._lock = threading.Lock()
 
         self.yolo_weights = yolo_weights or _env_str("YOLO_WEIGHTS", "runs/sku110k_s/weights/best.pt")
-        self.embedder_model = embedder_model or _env_str("EMBEDDER_MODEL", "runs/dinov3_ft")
-        self.model_id = embedder_model_id or _env_str("EMBEDDER_MODEL_ID", "runs/dinov3_ft")
+        self.embedder_model = embedder_model or _env_str("EMBEDDER_MODEL", "runs/dinov3_sampler")
+        self.model_id = embedder_model_id or _env_str("EMBEDDER_MODEL_ID", "runs/dinov3_sampler")
         self.imgsz = imgsz if imgsz is not None else int(os.environ.get("YOLO_IMGSZ", "1024"))
         self.det_conf = det_conf if det_conf is not None else float(os.environ.get("YOLO_CONF", "0.45"))
         self.det_iou = det_iou if det_iou is not None else float(os.environ.get("YOLO_IOU", "0.5"))
@@ -274,6 +298,7 @@ class GpuEngine:
             pils: list[Image.Image] = []
             for raw in payloads:
                 im = Image.open(io.BytesIO(raw))
+                im = ImageOps.exif_transpose(im)
                 im.load()
                 pils.append(im.convert("RGB"))
             decode_ms = (time.perf_counter() - t_decode) * 1000
@@ -346,12 +371,10 @@ def health():
 async def detect_and_embed(file: UploadFile = File(...)):
     t_req = time.perf_counter()
     eng = _require_engine()
-    raw = await file.read()
+    raw = await _read_upload_bounded(file, MAX_UPLOAD_BYTES)
     upload_read_ms = (time.perf_counter() - t_req) * 1000
     if not raw:
         raise HTTPException(400, "Empty image.")
-    if len(raw) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, "Image too large (max 25 MB).")
     try:
         result = await anyio.to_thread.run_sync(eng.detect_and_embed, raw)
     except ValueError as exc:
@@ -387,11 +410,16 @@ async def embed(files: list[UploadFile] = File(...)):
     payloads: list[bytes] = []
     total_bytes = 0
     for upload in files:
-        raw = await upload.read()
+        remaining = MAX_BATCH_UPLOAD_BYTES - total_bytes
+        if remaining <= 0:
+            raise HTTPException(413, "Batch upload too large (max 100 MB total).")
+        raw = await _read_upload_bounded(
+            upload,
+            min(MAX_UPLOAD_BYTES, remaining),
+            label=upload.filename,
+        )
         if not raw:
             raise HTTPException(400, f"Empty file: {upload.filename}")
-        if len(raw) > MAX_UPLOAD_BYTES:
-            raise HTTPException(413, f"File too large (max 25 MB): {upload.filename}")
         payloads.append(raw)
         total_bytes += len(raw)
     upload_read_ms = (time.perf_counter() - t_req) * 1000

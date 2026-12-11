@@ -13,6 +13,7 @@ Inside the main app (see app.py):
 Endpoints (all under /api/dashboard):
     GET /overview     counts, KPIs, data-quality findings, readiness checks
     GET /similarity   most similar SKU pairs from the gallery index
+    GET /benchmark    saved Stage-2 embedder comparison (tmp/benchmark_stage2.json)
     GET /media/...    image files under data/
 
 Mistake reports from the recognition UI are served by reports.py
@@ -45,6 +46,7 @@ GALLERY_ROOT = DATA_ROOT / "single_products"
 EVAL_ROOT = DATA_ROOT / "eval"
 GALLERY_DIR = Path("gallery")
 WEB_DIR = Path("web")
+BENCH_PATH = Path("tmp/benchmark_stage2.json")
 
 TINY_PX = 64  # short side below this is flagged
 MIN_GOOD_IMAGES = 3  # per-SKU minimum recommended for the gallery
@@ -639,6 +641,37 @@ def similarity(
     min_sim: float = Query(0.0, ge=-1.0, le=1.0),
 ) -> dict:
     return build_similarity(top, same_packaging, min_sim)
+
+
+def load_benchmark(path: Path | None = None) -> dict:
+    """Read the latest saved Stage-2 report. Does not run the benchmark."""
+    target = BENCH_PATH if path is None else path
+    if not target.is_file():
+        raise HTTPException(
+            404,
+            "No saved Stage-2 benchmark. Run: python benchmark_stage2.py "
+            "--models ft=runs/dinov3_ft sampler=runs/dinov3_sampler",
+        )
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(500, f"Saved benchmark is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise HTTPException(500, "Saved benchmark has no results list.")
+    saved_at = datetime.fromtimestamp(target.stat().st_mtime).isoformat(timespec="seconds")
+    return {
+        "source": target.as_posix(),
+        "saved_at": saved_at,
+        "threshold": data.get("threshold"),
+        "margin": data.get("margin"),
+        "k_search": data.get("k_search"),
+        "results": data["results"],
+    }
+
+
+@router.get("/benchmark")
+def benchmark() -> dict:
+    return load_benchmark(BENCH_PATH)
 
 
 @router.get("/media/{rel:path}")

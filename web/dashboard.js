@@ -495,6 +495,271 @@
     }
   }
 
+  // ------------------------------------------------------------ embedder benchmark
+  const BENCH_GROUPS = [
+    {
+      title: "Recognition",
+      rows: [
+        ["Top-1 accuracy", "Nearest gallery SKU is correct, before the accept rule", ["accuracy", "top1"], "pct", true],
+        ["Top-5 accuracy", "Right SKU is among the five nearest", ["accuracy", "top5"], "pct", true],
+        ["Recognized correctly", "Accepted, and the accepted SKU is the right one", ["accuracy", "recognized_ok_rate"], "pct", true],
+        ["Accepted as the wrong SKU", "Named a different product with enough confidence", ["accuracy", "misidentified_accept_rate"], "pct", false],
+        ["Known rejected", "Right product was closest, but the score or margin was too weak", ["accuracy", "known_rejected_rate"], "pct", false],
+        ["Top-1 errors", "Known crops whose nearest SKU is wrong", ["accuracy", "top1_errors"], "int", false],
+      ],
+    },
+    {
+      title: "What the wrong answers are",
+      rows: [
+        ["Size-sibling errors", "Same flavor, other volume (1.25L vs 2L)", ["errors_by_type", "size_sibling"], "int", false],
+        ["Flavor-sibling errors", "Same volume, other flavor", ["errors_by_type", "flavor_sibling"], "int", false],
+        ["Other errors", "Same brand, other line, packaging, or another brand", null, "int", false],
+      ],
+    },
+    {
+      title: "How far lookalikes sit",
+      rows: [
+        ["Margin when correct (median)", "Gap between the right SKU and the runner-up", ["distributions", "margin_when_correct", "p50"], "dec", true],
+        ["Margin when correct (weakest 10%)", "The tight correct matches", ["distributions", "margin_when_correct", "p10"], "dec", true],
+        ["Known correct cosine (weakest 10%)", "How similar a correct match still is", ["distributions", "known_correct_sim", "p10"], "dec", true],
+        ["Flavor-sibling cosine (strongest 10%)", "How alike same-size flavors stay in the gallery", ["gallery_cones", "proto_flavor_sibling_cosine", "p90"], "dec", false],
+        ["Size-sibling cosine (strongest 10%)", "How alike same-flavor sizes stay in the gallery", ["gallery_cones", "proto_size_sibling_cosine", "p90"], "dec", false],
+        ["Gap vs flavor siblings", "Same-SKU p10 minus flavor-sibling p90. Positive means they separate", ["gallery_cones", "gap_intra_p10_vs_flavor_sib_p90"], "dec", true],
+        ["Gap vs size siblings", "Same-SKU p10 minus size-sibling p90. Positive means they separate", ["gallery_cones", "gap_intra_p10_vs_size_sib_p90"], "dec", true],
+      ],
+    },
+    {
+      title: "Unknown products",
+      rows: [
+        ["Unknown false-accept", "A product that is not in the catalog was accepted", ["accuracy", "unknown_false_accept_rate"], "pct", false],
+        ["Unknown best cosine (median)", "Typical similarity of an unknown crop to its nearest SKU", ["distributions", "unknown_sim", "p50"], "dec", false],
+        ["Unknown best cosine (strongest 10%)", "The unknowns that look most like a catalog SKU", ["distributions", "unknown_sim", "p90"], "dec", false],
+      ],
+    },
+  ];
+
+  const OTHER_ERROR_KEYS = [
+    "same_brand_line_other",
+    "same_brand_other_line",
+    "same_brand_other_packaging",
+    "other_brand",
+  ];
+
+  const REL_LABEL = {
+    size_sibling: "size sibling",
+    flavor_sibling: "flavor sibling",
+    duplicate_sku_folder: "duplicate folder",
+    same_brand_line_other: "same line",
+    same_brand_other_line: "other line",
+    same_brand_other_packaging: "other packaging",
+    other_brand: "other brand",
+  };
+
+  function dig(obj, path) {
+    let cur = obj;
+    for (const key of path) {
+      if (cur == null) return null;
+      cur = cur[key];
+    }
+    return cur == null ? null : cur;
+  }
+
+  function otherErrors(row) {
+    const errors = row.errors_by_type || {};
+    return OTHER_ERROR_KEYS.reduce((sum, key) => sum + (Number(errors[key]) || 0), 0);
+  }
+
+  function benchValue(row, spec) {
+    if (spec[2] == null) return otherErrors(row);
+    const value = dig(row, spec[2]);
+    return value == null || Number.isNaN(Number(value)) ? null : Number(value);
+  }
+
+  function benchText(value, fmt) {
+    if (value == null) return "-";
+    if (fmt === "pct") return pct(value);
+    if (fmt === "dec") return Number(value).toFixed(3);
+    return String(Math.round(value));
+  }
+
+  function probeRows(results) {
+    const names = [];
+    for (const row of results) {
+      for (const name of Object.keys(row.hard_unknown_probes || {})) {
+        if (!names.includes(name)) names.push(name);
+      }
+    }
+    return names.map((name) => {
+      const sample = results
+        .map((row) => (row.hard_unknown_probes || {})[name])
+        .find(Boolean);
+      return {
+        label: `Probe ${name}`,
+        hint: sample ? sample.description : "Hard unknown that should stay rejected",
+        get: (row) => {
+          const probe = (row.hard_unknown_probes || {})[name];
+          return probe && probe.similarity != null ? Number(probe.similarity) : null;
+        },
+        extra: (row) => {
+          const probe = (row.hard_unknown_probes || {})[name];
+          if (!probe) return "";
+          return `${probe.status} · nearest ${probe.nearest_sku}`;
+        },
+        fmt: "dec",
+        higher: false,
+      };
+    });
+  }
+
+  function metricRows(results) {
+    const groups = BENCH_GROUPS.map((group) => ({
+      title: group.title,
+      rows: group.rows.map(([label, hint, path, fmt, higher]) => ({
+        label, hint, fmt, higher,
+        get: (row) => benchValue(row, [label, hint, path, fmt, higher]),
+        extra: () => "",
+      })),
+    }));
+    const probes = probeRows(results);
+    if (probes.length) groups[groups.length - 1].rows.push(...probes);
+    return groups;
+  }
+
+  function bestIndexes(results, getter, higher) {
+    let best = null;
+    const indexes = new Set();
+    results.forEach((row, index) => {
+      const value = getter(row);
+      if (value == null || Number.isNaN(value)) return;
+      if (best == null || (higher ? value > best : value < best)) {
+        best = value;
+        indexes.clear();
+        indexes.add(index);
+      } else if (value === best) {
+        indexes.add(index);
+      }
+    });
+    if (indexes.size === results.length) indexes.clear();
+    return indexes;
+  }
+
+  function renderVerdict(results) {
+    const scored = results.filter((row) => row.accuracy && row.accuracy.recognized_ok_rate != null);
+    if (!scored.length) return "";
+    const ranked = [...scored].sort(
+      (a, b) => b.accuracy.recognized_ok_rate - a.accuracy.recognized_ok_rate
+    );
+    const best = ranked[0];
+    const rest = ranked.slice(1);
+    if (!rest.length) {
+      return `<div class="bench-verdict"><b>${esc(best.label)}</b> is the only checkpoint in this run. It recognizes ${pct(best.accuracy.recognized_ok_rate)} of known crops correctly.</div>`;
+    }
+    const lead = best.accuracy.recognized_ok_rate - rest[0].accuracy.recognized_ok_rate;
+    const lines = [];
+    if (lead > 0.0001) {
+      lines.push(`<b>${esc(best.label)}</b> recognizes ${pct(best.accuracy.recognized_ok_rate)} of known crops correctly, ${(lead * 100).toFixed(1)} points ahead of ${rest.map((row) => esc(row.label)).join(" and ")}.`);
+    } else {
+      lines.push(`These checkpoints recognize the same share of known crops (${pct(best.accuracy.recognized_ok_rate)}).`);
+    }
+    const extras = [];
+    if (rest.every((row) => best.accuracy.misidentified_accept_rate < row.accuracy.misidentified_accept_rate)) {
+      extras.push(`fewer wrong accepts (${pct(best.accuracy.misidentified_accept_rate)})`);
+    }
+    if (rest.every((row) => best.accuracy.unknown_false_accept_rate < row.accuracy.unknown_false_accept_rate)) {
+      extras.push(`fewer unknown products accepted (${pct(best.accuracy.unknown_false_accept_rate)})`);
+    }
+    if (extras.length) lines.push(`It also has ${extras.join(" and ")}.`);
+    const strongerTop5 = rest.filter((row) => row.accuracy.top5 > best.accuracy.top5 + 0.0001);
+    if (strongerTop5.length) {
+      lines.push(`${strongerTop5.map((row) => `<b>${esc(row.label)}</b> still places the right SKU in the top 5 more often (${pct(row.accuracy.top5)} vs ${pct(best.accuracy.top5)})`).join(". ")}.`);
+    }
+    $("bench-winner").textContent = lead > 0.0001 ? `${best.label} ahead` : "tie";
+    return `<div class="bench-verdict">${lines.join(" ")}</div>`;
+  }
+
+  function renderConfusions(results) {
+    const cards = results.map((row) => {
+      const pairs = Object.entries(row.top_confusions || {});
+      const items = pairs.length
+        ? pairs.map(([pair, count]) => {
+            const match = /^(.*) -> (.*) \(([^)]+)\)$/.exec(pair);
+            const left = match ? match[1] : pair;
+            const right = match ? match[2] : "";
+            const rel = match ? (REL_LABEL[match[3]] || match[3]) : "";
+            return `<li><span class="confusion-count">${count}×</span><span><code>${esc(left)}</code> <span class="confusion-arrow">→</span> <code>${esc(right)}</code> <span class="flag warn">${esc(rel)}</span></span></li>`;
+          }).join("")
+        : `<li class="muted">No top-1 mistakes.</li>`;
+      return `<div><h3 class="sub-title">${esc(row.label)}</h3><ul class="confusion-list">${items}</ul></div>`;
+    }).join("");
+    return `<h3 class="sub-title">Top confusions</h3>
+      <p class="bench-note">Each line is a known crop whose nearest SKU was wrong. The count is how many crops made that same mistake.</p>
+      <div class="two-col">${cards}</div>`;
+  }
+
+  function renderBenchmark(data) {
+    const results = data.results || [];
+    const body = $("bench-body");
+    if (!results.length) {
+      $("bench-winner").textContent = "";
+      body.innerHTML = `<p class="muted">The saved report has no models.</p>`;
+      return;
+    }
+    const first = results[0];
+    const when = data.saved_at ? data.saved_at.replace("T", " ") : "unknown time";
+    $("bench-sub").innerHTML = `Held-out shelf crops scored with the production matcher
+      (threshold ${esc(plainNum(data.threshold))}, margin ${esc(plainNum(data.margin))}, ${esc(plainNum(data.k_search))} neighbors).
+      Saved ${esc(when)} from <code>${esc(data.source || "tmp/benchmark_stage2.json")}</code>.
+      ${num(first.n_known_eval)} known crops, ${num(first.n_unknown_eval)} unknown crops,
+      ${num(first.n_gallery_skus)} gallery SKUs.
+      ${num(first.n_known_missing_gallery)} known crops were skipped because that SKU is not in the gallery.
+      ${num(first.self_matches_removed)} gallery photos that were byte-identical to an eval crop were left out of that query.`;
+
+    const head = `<tr><th>Metric</th>${results.map((row) =>
+      `<th class="num"><span class="bench-model">${esc(row.label)}</span><span class="bench-model-sub">${esc(row.model)}</span></th>`
+    ).join("")}</tr>`;
+    const groups = metricRows(results).map((group) => {
+      const title = `<tr class="bench-group"><td colspan="${results.length + 1}">${esc(group.title)}</td></tr>`;
+      const rows = group.rows.map((spec) => {
+        const winners = bestIndexes(results, spec.get, spec.higher);
+        const cells = results.map((row, index) => {
+          const value = spec.get(row);
+          const extra = spec.extra(row);
+          const mark = winners.has(index) ? " metric-best" : "";
+          return `<td class="num${mark}">${benchText(value, spec.fmt)}${extra ? `<span class="bench-extra">${esc(extra)}</span>` : ""}</td>`;
+        }).join("");
+        return `<tr><td>${esc(spec.label)}<span class="bench-hint">${esc(spec.hint)}</span></td>${cells}</tr>`;
+      }).join("");
+      return title + rows;
+    }).join("");
+
+    body.innerHTML = `${renderVerdict(results)}
+      <div class="table-wrap"><table class="bench-table"><thead>${head}</thead><tbody>${groups}</tbody></table></div>
+      <p class="bench-note">Green cells are the better value in that row. Higher is better for accuracy, margin, and gaps. Lower is better for errors, lookalike cosine, and unknown accepts.</p>
+      ${renderConfusions(results)}`;
+  }
+
+  function plainNum(value) {
+    return value == null ? "-" : String(value);
+  }
+
+  async function loadBenchmark() {
+    const status = $("bench-status");
+    try {
+      const data = await getJSON("/api/dashboard/benchmark");
+      status.classList.add("hidden");
+      renderBenchmark(data);
+    } catch (err) {
+      $("bench-body").innerHTML = "";
+      $("bench-winner").textContent = "";
+      const missingRoute = err.message === "Not Found";
+      status.className = missingRoute ? "dash-status" : "dash-status error";
+      status.textContent = missingRoute
+        ? "This server was started before the benchmark view existed. Restart it, then refresh."
+        : `Could not load the benchmark: ${err.message}`;
+      status.classList.remove("hidden");
+    }
+  }
+
   // ------------------------------------------------------------ load + wire
   async function load() {
     const status = $("status");
@@ -513,6 +778,7 @@
       renderTable();
       renderQuality(o);
       await loadReports();
+      await loadBenchmark();
     } catch (err) {
       status.className = "dash-status error";
       status.textContent = `Could not load the dashboard: ${err.message}`;

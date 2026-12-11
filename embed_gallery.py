@@ -25,7 +25,7 @@ from pathlib import Path
 
 import faiss
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 try:
     from tqdm import tqdm
@@ -234,7 +234,21 @@ class DinoV3Embedder:
                 self.patch_size,
             )
 
-    def embed_pils(self, images: list[Image.Image]) -> np.ndarray:
+    def _default_batch_size(self) -> int:
+        import torch
+
+        if str(self.device).startswith("cuda") and torch.cuda.is_available():
+            try:
+                total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+                if total_gb <= 3.0:
+                    return 4
+                if total_gb <= 6.0:
+                    return 8
+            except Exception:
+                pass
+        return 32
+
+    def _embed_chunk(self, images: list[Image.Image]) -> np.ndarray:
         import torch
 
         canvases = [
@@ -252,12 +266,47 @@ class DinoV3Embedder:
             cls = cls / cls.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         return cls.cpu().numpy().astype(np.float32)
 
+    def embed_pils(
+        self,
+        images: list[Image.Image],
+        batch_size: int | None = None,
+    ) -> np.ndarray:
+        import torch
+
+        if not images:
+            dim = int(getattr(self.model.config, "hidden_size", 768))
+            return np.zeros((0, dim), dtype=np.float32)
+
+        hw_cap = self._default_batch_size()
+        eff_batch = max(1, min(int(batch_size), hw_cap) if batch_size else hw_cap)
+        use_cuda = str(self.device).startswith("cuda") and torch.cuda.is_available()
+
+        vectors: list[np.ndarray] = []
+        idx = 0
+        while idx < len(images):
+            chunk = images[idx : idx + eff_batch]
+            try:
+                vectors.append(self._embed_chunk(chunk))
+                idx += len(chunk)
+            except torch.OutOfMemoryError:
+                if use_cuda:
+                    torch.cuda.empty_cache()
+                if eff_batch > 1:
+                    eff_batch = max(1, eff_batch // 2)
+                    logging.warning(
+                        "CUDA OOM during DINOv3 embedding; retrying with batch_size=%d",
+                        eff_batch,
+                    )
+                    continue
+                raise
+        return np.vstack(vectors)
+
     def embed_paths(self, paths: list[Path], batch_size: int) -> np.ndarray:
         vectors: list[np.ndarray] = []
         for start in tqdm(range(0, len(paths), batch_size), desc="Embedding DINO"):
             batch = paths[start : start + batch_size]
-            images = [Image.open(path) for path in batch]
-            vectors.append(self.embed_pils(images))
+            images = [ImageOps.exif_transpose(Image.open(path)) for path in batch]
+            vectors.append(self.embed_pils(images, batch_size=batch_size))
         if not vectors:
             raise ValueError("No images to embed.")
         return np.vstack(vectors)
@@ -307,7 +356,7 @@ class SiglipEmbedder:
         vectors: list[np.ndarray] = []
         for start in tqdm(range(0, len(paths), batch_size), desc="Embedding SigLIP"):
             batch = paths[start : start + batch_size]
-            images = [Image.open(path) for path in batch]
+            images = [ImageOps.exif_transpose(Image.open(path)) for path in batch]
             vectors.append(self.embed_pils(images))
         if not vectors:
             raise ValueError("No images to embed.")
@@ -344,7 +393,7 @@ def embed_images(
             batch = records[start : start + batch_size]
             tensors = []
             for rec in batch:
-                image = Image.open(rec["image_path"]).convert("RGB")
+                image = ImageOps.exif_transpose(Image.open(rec["image_path"])).convert("RGB")
                 tensors.append(preprocess(image))
             pixel_values = torch.stack(tensors).to(device)
             feats = model.encode_image(pixel_values)
@@ -370,11 +419,16 @@ def write_outputs(
     canvas_width: int,
     canvas_height: int,
 ) -> None:
+    import os
+    import uuid
+
     out_dir.mkdir(parents=True, exist_ok=True)
     index_path = out_dir / "faiss.index"
     meta_path = out_dir / "metadata.json"
 
-    faiss.write_index(index, str(index_path))
+    tag = uuid.uuid4().hex[:8]
+    tmp_index = out_dir / f".faiss.{tag}.index.tmp"
+    tmp_meta = out_dir / f".metadata.{tag}.json.tmp"
 
     payload = {
         "embedder": embedder_family(model_id),
@@ -395,7 +449,17 @@ def write_outputs(
             for i, rec in enumerate(records)
         ],
     }
-    meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    try:
+        faiss.write_index(index, str(tmp_index))
+        tmp_meta.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_index, index_path)
+        os.replace(tmp_meta, meta_path)
+    except Exception:
+        tmp_index.unlink(missing_ok=True)
+        tmp_meta.unlink(missing_ok=True)
+        raise
+
     logging.info("Wrote %s (%d vectors)", index_path, index.ntotal)
     logging.info("Wrote %s", meta_path)
 

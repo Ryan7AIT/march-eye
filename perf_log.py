@@ -98,17 +98,38 @@ def format_perf_line(entry: dict[str, Any]) -> str:
     return f"{header} | {total_str}".rstrip(" |")
 
 
-class PerfLogger:
-    """Thread-safe JSONL performance logger."""
+DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB before rotating to .1
+TAIL_READ_WINDOW_BYTES = 512 * 1024       # Read last 512 KB for recent queries
 
-    def __init__(self, log_path: Path | str | None = None, *, use_default: bool = True) -> None:
+
+class PerfLogger:
+    """Thread-safe JSONL performance logger with size-based rotation and tail reading."""
+
+    def __init__(
+        self,
+        log_path: Path | str | None = None,
+        *,
+        use_default: bool = True,
+        max_bytes: int = DEFAULT_MAX_LOG_BYTES,
+    ) -> None:
         if log_path is not None:
             self.path: Path | None = Path(log_path)
         elif use_default:
             self.path = default_perf_log_path()
         else:
             self.path = None
+        self.max_bytes = max(1024, int(max_bytes))
         self._lock = threading.Lock()
+
+    def _rotate_if_needed_locked(self) -> None:
+        if self.path is None or not self.path.is_file():
+            return
+        try:
+            if self.path.stat().st_size >= self.max_bytes:
+                backup = self.path.with_suffix(self.path.suffix + ".1")
+                os.replace(self.path, backup)
+        except OSError:
+            pass
 
     def record(self, entry: dict[str, Any]) -> dict[str, Any]:
         payload = {"ts": _utc_now_iso(), **entry}
@@ -118,6 +139,7 @@ class PerfLogger:
             with self._lock:
                 try:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
+                    self._rotate_if_needed_locked()
                     with self.path.open("a", encoding="utf-8") as fh:
                         fh.write(line + "\n")
                 except OSError as exc:
@@ -134,18 +156,23 @@ class PerfLogger:
             return []
         rows: list[dict[str, Any]] = []
         try:
-            with self.path.open("r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        item = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if endpoint and item.get("endpoint") != endpoint:
-                        continue
-                    rows.append(item)
+            size = self.path.stat().st_size
+            with self.path.open("rb") as fh:
+                if limit > 0 and size > TAIL_READ_WINDOW_BYTES:
+                    fh.seek(max(0, size - TAIL_READ_WINDOW_BYTES))
+                    fh.readline()  # discard partial first line
+                text = fh.read().decode("utf-8", errors="replace")
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if endpoint and item.get("endpoint") != endpoint:
+                    continue
+                rows.append(item)
         except OSError:
             return []
         if limit > 0:

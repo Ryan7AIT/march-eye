@@ -14,7 +14,7 @@ import shutil
 import uuid
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 PACKAGING_CLASSES = ("bottle", "can", "carton")
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
@@ -170,6 +170,7 @@ def decode_image(data: bytes) -> Image.Image:
         raise EnrollError("Empty file.")
     try:
         image = Image.open(io.BytesIO(data))
+        image = ImageOps.exif_transpose(image)
         image.load()
         return image.convert("RGB")
     except Exception as exc:

@@ -266,3 +266,49 @@ tr.detail td { background: #fafbfc; padding: 14px 16px; }
   .report-card { grid-template-columns: 1fr 1fr; }
   .report-card .report-actions { grid-column: 1 / -1; }
 }
+
+/* ---------- embedder benchmark ---------- */
+.bench-verdict {
+  background: var(--green-bg);
+  border: 1px solid #bbf7d0;
+  border-radius: 12px;
+  padding: 12px 16px;
+  margin: 0 0 14px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+.bench-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.bench-table th,
+.bench-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.bench-table th {
+  background: #f8fafc;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  position: sticky;
+  top: 0;
+}
+.bench-table td.num,
+.bench-table th.num { text-align: right; white-space: nowrap; }
+.bench-table td.metric-best { background: var(--green-bg); font-weight: 700; }
+.bench-table tr.bench-group td {
+  background: #f8fafc;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  padding-top: 12px;
+}
+.bench-hint { display: block; font-weight: 500; color: var(--text-muted); font-size: 11px; margin-top: 2px; }
+.bench-model { font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; font-weight: 700; color: var(--text); }
+.bench-model-sub { display: block; font-family: Consolas, "Cascadia Mono", monospace; font-weight: 500; font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+.bench-extra { display: block; font-size: 11px; font-weight: 500; color: var(--text-muted); }
+.bench-note { font-size: 12px; color: var(--text-muted); margin: 8px 0 16px; }
+.confusion-list { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+.confusion-list li { font-size: 12.5px; display: flex; gap: 8px; align-items: baseline; }
+.confusion-count { font-weight: 700; min-width: 28px; font-variant-numeric: tabular-nums; }
+.confusion-arrow { color: var(--text-muted); }
