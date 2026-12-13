@@ -79,10 +79,13 @@ def format_perf_line(entry: dict[str, Any]) -> str:
     order = (
         "upload_read",
         "decode",
+        "client_resize",
         "network",
         "gpu_rpc_total",
         "detect",
         "gpu_crop",
+        "embed_prep",
+        "embed_gpu",
         "embed",
         "crop_write",
         "faiss_match",

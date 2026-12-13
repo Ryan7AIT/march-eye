@@ -440,5 +440,100 @@ class EnrichedContractAdminStatsAndLogRotationTests(unittest.TestCase):
             self.assertEqual(recent[-1]["request_id"], "req_19")
 
 
+class LatencyOptimizationTests(unittest.TestCase):
+    def test_float16_wire_encoding_halves_size_and_preserves_cosine(self) -> None:
+        from remote_gpu import _decode_vectors_b64
+
+        rng = np.random.default_rng(42)
+        vecs = l2_normalize(rng.normal(size=(32, 768)).astype(np.float32))
+        b64_f32 = gpu_worker.encode_vectors_b64(vecs, dtype="float32")
+        b64_f16 = gpu_worker.encode_vectors_b64(vecs, dtype="float16")
+        self.assertLess(len(b64_f16), len(b64_f32) * 0.55)
+
+        decoded = _decode_vectors_b64(b64_f16, 32, 768, dtype="float16")
+        self.assertEqual(decoded.dtype, np.float32)
+        self.assertEqual(decoded.shape, (32, 768))
+        cosines = (vecs * decoded).sum(axis=1)
+        self.assertGreater(float(cosines.min()), 0.9999)
+
+    def test_opencv_letterbox_matches_pil_letterbox_geometry(self) -> None:
+        # Synthetic tall bottle gradient crop
+        arr = np.zeros((180, 70, 3), dtype=np.uint8)
+        arr[:, :, 0] = np.linspace(10, 240, 180, dtype=np.uint8)[:, None]
+        arr[:, :, 1] = np.linspace(30, 210, 70, dtype=np.uint8)[None, :]
+        arr[:, :, 2] = 120
+
+        pil_out = np.asarray(gpu_worker._letterbox_rect(Image.fromarray(arr), 224, 640), dtype=np.uint8)
+        cv_out = np.zeros((640, 224, 3), dtype=np.uint8)
+        gpu_worker._letterbox_rgb_into(arr, cv_out, 224, 640)
+
+        self.assertEqual(cv_out.shape, pil_out.shape)
+        # Black padding regions match identically and resized content stays closely aligned.
+        mean_abs_diff = float(np.abs(cv_out.astype(np.float32) - pil_out.astype(np.float32)).mean())
+        self.assertLess(mean_abs_diff, 1.5)
+
+    def test_pod_client_presizes_large_photo_rescales_boxes_and_decodes_float16(self) -> None:
+        seen_headers: dict[str, str] = {}
+        seen_sizes: list[tuple[int, int]] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            seen_headers["x-embedding-dtype"] = req.headers.get("X-Embedding-Dtype", "")
+            # Extract multipart JPEG size sent to RunPod
+            raw = req.content
+            start = raw.find(b"\xff\xd8\xff")
+            end = raw.rfind(b"\xff\xd9") + 2
+            im = Image.open(io.BytesIO(raw[start:end]))
+            seen_sizes.append(im.size)
+
+            vecs = np.stack([_unit_vec(0, 8)])
+            return httpx.Response(
+                200,
+                json={
+                    "width": im.size[0],
+                    "height": im.size[1],
+                    "model_id": "runs/dinov3_sampler",
+                    "canvas": {"width": 224, "height": 640},
+                    "embedding_dim": 8,
+                    "embedding_dtype": "float16",
+                    "detections": [{"id": 0, "det_conf": 0.91, "box": [100, 200, 300, 500]}],
+                    "embeddings_b64": gpu_worker.encode_vectors_b64(vecs, dtype="float16"),
+                    "timings_ms": {
+                        "decode": 20.0,
+                        "detect": 30.0,
+                        "crop": 5.0,
+                        "embed_prep": 12.0,
+                        "embed_gpu": 45.0,
+                        "embed": 57.0,
+                    },
+                },
+            )
+
+        big_photo = _jpeg_bytes((20, 60, 120), size=(3000, 4000))
+        client = RemoteGpuClient(
+            base_url="https://pod.runpod.net",
+            api_key="secret",
+            send_max_side=2000,
+            wire_dtype="float16",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            dets, vecs, timings = client.detect_and_embed(
+                big_photo,
+                expected_model_id="runs/dinov3_sampler",
+                expected_canvas=(224, 640),
+            )
+            self.assertEqual(seen_headers["x-embedding-dtype"], "float16")
+            self.assertEqual(seen_sizes[-1], (1500, 2000))
+            # Boxes rescaled 2x back to original 3000x4000 coordinates!
+            self.assertEqual(dets[0]["box"], [200, 400, 600, 1000])
+            self.assertEqual(vecs.dtype, np.float32)
+            self.assertAlmostEqual(float(vecs[0, 0]), 1.0, places=3)
+            self.assertIn("client_resize", timings)
+            self.assertEqual(timings["embed_prep"], 12.0)
+            self.assertEqual(timings["embed_gpu"], 45.0)
+        finally:
+            client.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,7 @@ htmlcov/
 .env
 .env.*
 !.env.example
+!.env.gpu.example
 
 # OS / IDE
 .DS_Store

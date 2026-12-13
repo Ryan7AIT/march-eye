@@ -85,7 +85,11 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
                 return {"error": "Empty image payload."}
             if len(raw) > MAX_UPLOAD_BYTES:
                 return {"error": "Image too large (max 25 MB)."}
-            result = eng.detect_and_embed(raw)
+            wire_dtype = str(inp.get("wire_dtype") or "float32")
+            try:
+                result = eng.detect_and_embed(raw, wire_dtype=wire_dtype)
+            except TypeError:
+                result = eng.detect_and_embed(raw)
             timings = result.setdefault("timings_ms", {})
             timings["total"] = round((time.perf_counter() - t0) * 1000, 1)
             return result
@@ -97,7 +101,11 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
             if len(items) > MAX_EMBED_FILES:
                 return {"error": f"Too many images (max {MAX_EMBED_FILES})."}
             payloads = [base64.b64decode(b64) for b64 in items]
-            result = eng.embed_bytes_list(payloads)
+            wire_dtype = str(inp.get("wire_dtype") or "float32")
+            try:
+                result = eng.embed_bytes_list(payloads, wire_dtype=wire_dtype)
+            except TypeError:
+                result = eng.embed_bytes_list(payloads)
             timings = result.setdefault("timings_ms", {})
             timings["total"] = round((time.perf_counter() - t0) * 1000, 1)
             return result

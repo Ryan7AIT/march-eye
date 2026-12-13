@@ -36,9 +36,27 @@ logger = logging.getLogger("shelf-remote-gpu")
 RETRYABLE_STATUS_CODES = {502, 503, 504}
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_RETRY_BACKOFF_S = 0.4
+DEFAULT_SEND_MAX_SIDE = 2048
+DEFAULT_SEND_QUALITY = 88
+DEFAULT_WIRE_DTYPE = "float16"
 SERVERLESS_INLINE_MAX_BYTES = 4_500_000  # ~6 MB base64, safely under RunPod's 10 MB cap
 SERVERLESS_RESIZE_MAX_SIDE = 2048
 SERVERLESS_EMBED_CHUNK = 16
+
+
+def _default_http_limits() -> httpx.Limits:
+    return httpx.Limits(
+        max_keepalive_connections=10,
+        max_connections=20,
+        keepalive_expiry=60.0,
+    )
+
+
+def _normalize_wire_dtype(raw: str | None) -> str:
+    clean = (raw or DEFAULT_WIRE_DTYPE).strip().lower()
+    if clean in ("float16", "fp16", "f16"):
+        return "float16"
+    return "float32"
 
 
 class RemoteGpuError(RuntimeError):
@@ -49,15 +67,25 @@ class RemoteGpuError(RuntimeError):
         self.status_code = status_code
 
 
-def _decode_vectors_b64(encoded: str, count: int, dim: int) -> np.ndarray:
+def _decode_vectors_b64(
+    encoded: str,
+    count: int,
+    dim: int,
+    *,
+    dtype: str = "float32",
+) -> np.ndarray:
     if count <= 0:
         return np.zeros((0, dim), dtype=np.float32)
     raw = base64.b64decode(encoded)
-    expected_bytes = count * dim * 4
+    is_f16 = dtype.strip().lower() in ("float16", "fp16", "f16")
+    elem_bytes = 2 if is_f16 else 4
+    expected_bytes = count * dim * elem_bytes
     if len(raw) != expected_bytes:
         raise RemoteGpuError(
-            f"Malformed embedding payload from GPU worker (got {len(raw)} bytes, expected {expected_bytes})."
+            f"Malformed embedding payload from GPU worker (got {len(raw)} bytes, expected {expected_bytes} for {dtype})."
         )
+    if is_f16:
+        return np.frombuffer(raw, dtype=np.float16).reshape(count, dim).astype(np.float32)
     return np.frombuffer(raw, dtype=np.float32).reshape(count, dim).copy()
 
 
@@ -89,42 +117,77 @@ def verify_worker_compatibility(
                 )
 
 
+def _prepare_rpc_image(
+    image_bytes: bytes,
+    *,
+    max_side: int = DEFAULT_SEND_MAX_SIDE,
+    quality: int = DEFAULT_SEND_QUALITY,
+    max_bytes: int | None = None,
+) -> tuple[bytes, float, float]:
+    """Optionally downscale oversized shelf photos on the VPS before uploading to RunPod.
+
+    Keeps full original resolution in VPS/cloud storage while shrinking 4-15 MB phone
+    uploads to ~350-500 KB (~10x smaller upload + ~6x faster GPU decode).
+    Returns (payload_bytes, scale_x_to_orig, scale_y_to_orig).
+    """
+    if max_side <= 0 and (max_bytes is None or len(image_bytes) <= max_bytes):
+        return image_bytes, 1.0, 1.0
+
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as raw_im:
+            exif = raw_im.getexif()
+            orientation = exif.get(274, 1) if exif else 1
+            orig_w, orig_h = raw_im.size
+            if orientation in (5, 6, 7, 8):
+                orig_w, orig_h = orig_h, orig_w
+
+            long_side = max(orig_w, orig_h)
+            needs_resize = max_side > 0 and long_side > max_side
+            needs_recompress = max_bytes is not None and len(image_bytes) > max_bytes
+            if not needs_resize and not needs_recompress:
+                return image_bytes, 1.0, 1.0
+
+            im = ImageOps.exif_transpose(raw_im).convert("RGB")
+            orig_w, orig_h = im.size
+            if needs_resize:
+                ratio = max_side / float(max(orig_w, orig_h))
+                new_w = max(1, int(round(orig_w * ratio)))
+                new_h = max(1, int(round(orig_h * ratio)))
+                im = im.resize((new_w, new_h), Image.BICUBIC)
+            else:
+                new_w, new_h = orig_w, orig_h
+
+            q = max(50, min(95, int(quality)))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=q, optimize=True)
+            payload = buf.getvalue()
+            if max_bytes is not None and len(payload) > max_bytes:
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=78, optimize=True)
+                payload = buf.getvalue()
+
+            # Never send a larger payload than the original if we didn't shrink dimensions.
+            if not needs_resize and len(payload) >= len(image_bytes):
+                return image_bytes, 1.0, 1.0
+
+            return payload, orig_w / float(new_w), orig_h / float(new_h)
+    except Exception:
+        return image_bytes, 1.0, 1.0
+
+
 def _prepare_serverless_image(
     image_bytes: bytes,
     *,
     max_bytes: int = SERVERLESS_INLINE_MAX_BYTES,
     max_side: int = SERVERLESS_RESIZE_MAX_SIDE,
 ) -> tuple[bytes, float, float]:
-    """Ensure image bytes fit safely under RunPod Serverless's 10 MB JSON limit.
-
-    Returns (payload_bytes, scale_x_to_orig, scale_y_to_orig).
-    """
-    if len(image_bytes) <= max_bytes:
-        return image_bytes, 1.0, 1.0
-
-    with Image.open(io.BytesIO(image_bytes)) as raw_im:
-        im = ImageOps.exif_transpose(raw_im).convert("RGB")
-        orig_w, orig_h = im.size
-        long_side = max(orig_w, orig_h)
-        if long_side > max_side:
-            ratio = max_side / float(long_side)
-            new_w = max(1, int(round(orig_w * ratio)))
-            new_h = max(1, int(round(orig_h * ratio)))
-            im = im.resize((new_w, new_h), Image.BICUBIC)
-        else:
-            new_w, new_h = orig_w, orig_h
-
-        buf = io.BytesIO()
-        im.save(buf, format="JPEG", quality=90, optimize=True)
-        payload = buf.getvalue()
-        if len(payload) > max_bytes:
-            buf = io.BytesIO()
-            im.save(buf, format="JPEG", quality=78, optimize=True)
-            payload = buf.getvalue()
-
-        scale_x = orig_w / float(new_w)
-        scale_y = orig_h / float(new_h)
-        return payload, scale_x, scale_y
+    """Ensure image bytes fit safely under RunPod Serverless's 10 MB JSON limit."""
+    return _prepare_rpc_image(
+        image_bytes,
+        max_side=max_side,
+        quality=90,
+        max_bytes=max_bytes,
+    )
 
 
 def _rescale_detections(detections: list[dict], scale_x: float, scale_y: float) -> list[dict]:
@@ -160,6 +223,9 @@ class RemoteGpuClient:
         transport: httpx.BaseTransport | None = None,
         max_retries: int | None = None,
         retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
+        send_max_side: int | None = None,
+        send_quality: int | None = None,
+        wire_dtype: str | None = None,
     ) -> None:
         url = (base_url if base_url is not None else os.environ.get("GPU_WORKER_URL", "")).strip()
         if not url:
@@ -179,11 +245,27 @@ class RemoteGpuClient:
             else int(os.environ.get("GPU_MAX_RETRIES", str(DEFAULT_MAX_RETRIES)))
         )
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
-        headers = {"X-API-Key": self.api_key} if self.api_key else {}
+        self.send_max_side = (
+            int(send_max_side)
+            if send_max_side is not None
+            else int(os.environ.get("GPU_SEND_MAX_SIDE", str(DEFAULT_SEND_MAX_SIDE)))
+        )
+        self.send_quality = (
+            int(send_quality)
+            if send_quality is not None
+            else int(os.environ.get("GPU_SEND_QUALITY", str(DEFAULT_SEND_QUALITY)))
+        )
+        self.wire_dtype = _normalize_wire_dtype(
+            wire_dtype if wire_dtype is not None else os.environ.get("GPU_WIRE_DTYPE", DEFAULT_WIRE_DTYPE)
+        )
+        headers: dict[str, str] = {"X-Embedding-Dtype": self.wire_dtype}
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
         self._client = httpx.Client(
             base_url=self.base_url,
             headers=headers,
             timeout=httpx.Timeout(read_timeout, connect=15.0),
+            limits=_default_http_limits(),
             transport=transport,
         )
 
@@ -266,11 +348,19 @@ class RemoteGpuClient:
         expected_canvas: tuple[int, int] | None = None,
         image_url: str | None = None,
     ) -> tuple[list[dict], np.ndarray, dict]:
+        t_resize = time.perf_counter()
+        send_bytes, scale_x, scale_y = _prepare_rpc_image(
+            image_bytes,
+            max_side=self.send_max_side,
+            quality=self.send_quality,
+        )
+        client_resize_ms = (time.perf_counter() - t_resize) * 1000
+
         t_rpc = time.perf_counter()
         response = self._request_with_retry(
             "POST",
             "/detect-and-embed",
-            files={"file": ("shelf.jpg", image_bytes, "image/jpeg")},
+            files={"file": ("shelf.jpg", send_bytes, "image/jpeg")},
         )
         rpc_total_ms = (time.perf_counter() - t_rpc) * 1000
 
@@ -281,13 +371,21 @@ class RemoteGpuClient:
             expected_model_id=expected_model_id,
             expected_canvas=expected_canvas,
         )
-        detections = data.get("detections") or []
+        detections = _rescale_detections(data.get("detections") or [], scale_x, scale_y)
         dim = int(data.get("embedding_dim") or 768)
-        vectors = _decode_vectors_b64(data.get("embeddings_b64", ""), len(detections), dim)
+        resp_dtype = str(data.get("embedding_dtype") or "float32")
+        vectors = _decode_vectors_b64(
+            data.get("embeddings_b64", ""),
+            len(detections),
+            dim,
+            dtype=resp_dtype,
+        )
 
         raw_t = data.get("timings_ms") or {}
         gpu_detect = float(raw_t.get("detect", 0.0))
         gpu_embed = float(raw_t.get("embed", 0.0))
+        gpu_embed_prep = float(raw_t.get("embed_prep", 0.0))
+        gpu_embed_gpu = float(raw_t.get("embed_gpu", 0.0))
         gpu_crop = float(raw_t.get("crop", 0.0))
         gpu_decode = float(raw_t.get("decode", 0.0))
         gpu_upload_read = float(raw_t.get("upload_read", 0.0))
@@ -296,7 +394,7 @@ class RemoteGpuClient:
         )
         network_ms = max(0.0, rpc_total_ms - gpu_total)
 
-        timings = {
+        timings: dict[str, float] = {
             "gpu_rpc_total": round(rpc_total_ms, 1),
             "network": round(network_ms, 1),
             "gpu_total": round(gpu_total, 1),
@@ -306,6 +404,12 @@ class RemoteGpuClient:
             "gpu_crop": round(gpu_crop, 1),
             "embed": round(gpu_embed, 1),
         }
+        if scale_x != 1.0 or scale_y != 1.0:
+            timings["client_resize"] = round(client_resize_ms, 1)
+        if "embed_prep" in raw_t:
+            timings["embed_prep"] = round(gpu_embed_prep, 1)
+        if "embed_gpu" in raw_t:
+            timings["embed_gpu"] = round(gpu_embed_gpu, 1)
         return detections, vectors, timings
 
     def embed_pils_with_timings(
@@ -339,7 +443,13 @@ class RemoteGpuClient:
         )
         count = int(data.get("count", len(images)))
         dim = int(data.get("embedding_dim") or 768)
-        vectors = _decode_vectors_b64(data.get("embeddings_b64", ""), count, dim)
+        resp_dtype = str(data.get("embedding_dtype") or "float32")
+        vectors = _decode_vectors_b64(
+            data.get("embeddings_b64", ""),
+            count,
+            dim,
+            dtype=resp_dtype,
+        )
 
         raw_t = data.get("timings_ms") or {}
         gpu_embed = float(raw_t.get("embed", data.get("embed_ms", 0.0)))
@@ -420,6 +530,8 @@ class ServerlessGpuClient:
             else int(os.environ.get("GPU_MAX_RETRIES", str(DEFAULT_MAX_RETRIES)))
         )
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self.send_max_side = int(os.environ.get("GPU_SEND_MAX_SIDE", str(SERVERLESS_RESIZE_MAX_SIDE)))
+        self.wire_dtype = _normalize_wire_dtype(os.environ.get("GPU_WIRE_DTYPE", DEFAULT_WIRE_DTYPE))
         self._client = httpx.Client(
             base_url=self.base_url,
             headers={
@@ -427,6 +539,7 @@ class ServerlessGpuClient:
                 "Content-Type": "application/json",
             },
             timeout=httpx.Timeout(min(self.timeout_s, 95.0), connect=15.0),
+            limits=_default_http_limits(),
             transport=transport,
         )
 
@@ -532,12 +645,20 @@ class ServerlessGpuClient:
         scale_x = scale_y = 1.0
 
         if self.pass_image_url and image_url and image_url.startswith(("http://", "https://")):
-            payload: dict[str, Any] = {"task": "detect_and_embed", "image_url": image_url}
+            payload: dict[str, Any] = {
+                "task": "detect_and_embed",
+                "image_url": image_url,
+                "wire_dtype": self.wire_dtype,
+            }
         else:
-            resized_bytes, scale_x, scale_y = _prepare_serverless_image(image_bytes)
+            resized_bytes, scale_x, scale_y = _prepare_serverless_image(
+                image_bytes,
+                max_side=self.send_max_side,
+            )
             payload = {
                 "task": "detect_and_embed",
                 "image_b64": base64.b64encode(resized_bytes).decode("ascii"),
+                "wire_dtype": self.wire_dtype,
             }
 
         data = self._run_job(payload)
@@ -550,7 +671,13 @@ class ServerlessGpuClient:
         )
         detections = _rescale_detections(data.get("detections") or [], scale_x, scale_y)
         dim = int(data.get("embedding_dim") or 768)
-        vectors = _decode_vectors_b64(data.get("embeddings_b64", ""), len(detections), dim)
+        resp_dtype = str(data.get("embedding_dtype") or "float32")
+        vectors = _decode_vectors_b64(
+            data.get("embeddings_b64", ""),
+            len(detections),
+            dim,
+            dtype=resp_dtype,
+        )
 
         raw_t = data.get("timings_ms") or {}
         gpu_detect = float(raw_t.get("detect", 0.0))
@@ -595,7 +722,9 @@ class ServerlessGpuClient:
         gpu_embed_total = 0.0
         for start in range(0, len(encoded_all), SERVERLESS_EMBED_CHUNK):
             chunk = encoded_all[start : start + SERVERLESS_EMBED_CHUNK]
-            data = self._run_job({"task": "embed", "images_b64": chunk})
+            data = self._run_job(
+                {"task": "embed", "images_b64": chunk, "wire_dtype": self.wire_dtype}
+            )
             verify_worker_compatibility(
                 data,
                 expected_model_id=expected_model_id,
@@ -603,7 +732,10 @@ class ServerlessGpuClient:
             )
             dim = int(data.get("embedding_dim") or 768)
             count = int(data.get("count", len(chunk)))
-            vec_chunks.append(_decode_vectors_b64(data.get("embeddings_b64", ""), count, dim))
+            resp_dtype = str(data.get("embedding_dtype") or "float32")
+            vec_chunks.append(
+                _decode_vectors_b64(data.get("embeddings_b64", ""), count, dim, dtype=resp_dtype)
+            )
             raw_t = data.get("timings_ms") or {}
             gpu_embed_total += float(raw_t.get("embed", data.get("embed_ms", 0.0)))
 

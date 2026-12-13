@@ -22,11 +22,14 @@ COPY rp_handler.py /app/rp_handler.py
 ENV YOLO_WEIGHTS=/runpod-volume/models/best.pt
 ENV EMBEDDER_MODEL=/runpod-volume/models/dinov3_sampler
 ENV EMBEDDER_MODEL_ID=runs/dinov3_sampler
+ENV GPU_USE_AMP=auto
+ENV GPU_ATTN_IMPL=sdpa
+ENV GPU_FAST_PREPROCESS=1
+ENV EMBED_BATCH_SIZE=64
 ENV YOLO_IMGSZ=1024
 ENV YOLO_CONF=0.45
 ENV YOLO_IOU=0.5
 ENV YOLO_MAX_DET=700
 ENV CROP_PAD=0.05
-ENV EMBED_BATCH_SIZE=32
 
 CMD ["python", "-u", "/app/rp_handler.py"]
