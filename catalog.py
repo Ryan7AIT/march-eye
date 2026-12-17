@@ -6,13 +6,15 @@ Visual search and live gallery updates run when a ShelfPipeline is on app.state.
 
 from __future__ import annotations
 
+import csv
+import io
 import time
 from pathlib import Path
 from urllib.parse import quote
 
 import anyio
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
@@ -53,7 +55,7 @@ router = APIRouter(prefix="/api/catalog", tags=["catalog"])
 
 
 class CreateSkuBody(BaseModel):
-    sku_id: str = Field(..., min_length=1)
+    sku_id: str | None = Field(None)
     packaging_type: str = Field(..., min_length=1)
     external_id: str | None = Field(None, max_length=120)
     display_name: str | None = Field(None, max_length=160)
@@ -169,6 +171,7 @@ def list_catalog_skus(gallery_root: Path, app_db=None) -> list[dict]:
                     "packaging_type": packaging,
                     "external_id": db_info.get("external_id") if db_info else None,
                     "display_name": db_info.get("display_name") if db_info else None,
+                    "metadata_reviewed": bool(db_info.get("metadata_reviewed", False)) if db_info else False,
                     "pending_embed": db_info.get("pending_images", 0) if db_info else 0,
                     "n_images": len(images),
                     "thumb_url": media_url(packaging, sku_dir.name, thumb.name) if thumb else None,
@@ -298,8 +301,13 @@ def list_skus_api(request: Request) -> dict:
 
 @router.post("/skus")
 def create_sku_api(request: Request, body: CreateSkuBody) -> dict:
+    raw_sku_id = (body.sku_id or "").strip()
+    if not raw_sku_id and body.display_name and body.display_name.strip():
+        raw_sku_id = body.display_name.strip().lower()
+    if not raw_sku_id:
+        raise HTTPException(400, "Provide a designation or folder SKU id.")
     try:
-        created = create_sku(GALLERY_ROOT, body.sku_id, body.packaging_type)
+        created = create_sku(GALLERY_ROOT, raw_sku_id, body.packaging_type)
     except EnrollError as exc:
         raise http_enroll(exc)
     app_db = db_of(request)
@@ -313,9 +321,114 @@ def create_sku_api(request: Request, body: CreateSkuBody) -> dict:
             )
             created["external_id"] = row["external_id"]
             created["display_name"] = row["display_name"]
+            created["metadata_reviewed"] = bool(row.get("metadata_reviewed", False))
         except DbError as exc:
             raise http_enroll(exc)
     return created
+
+
+@router.get("/metadata/export-csv")
+def export_metadata_csv(request: Request) -> Response:
+    """Export all SKUs (folder key, packaging, external_id, designation) as UTF-8 CSV."""
+    app_db = db_of(request)
+    if app_db is None:
+        raise HTTPException(503, "Database is not initialized.")
+    rows = list_catalog_skus(GALLERY_ROOT, app_db=app_db)
+    # Ensure every disk SKU has an initialized DB row so external_id & display_name are populated.
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["sku_id", "packaging_type", "external_id", "display_name", "metadata_reviewed"])
+    for row in rows:
+        sku_row = app_db.ensure_sku(row["sku_id"], row["packaging_type"])
+        writer.writerow(
+            [
+                sku_row["sku_id"],
+                sku_row["packaging_type"],
+                sku_row["external_id"],
+                sku_row["display_name"],
+                1 if sku_row.get("metadata_reviewed") else 0,
+            ]
+        )
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="sku_metadata.csv"'},
+    )
+
+
+@router.post("/metadata/import-csv")
+async def import_metadata_csv(
+    request: Request,
+    file: UploadFile = File(...),
+    dry_run: bool = Query(True),
+) -> dict:
+    """Validate and optionally apply bulk external_id / designation CSV updates."""
+    app_db = db_of(request)
+    if app_db is None:
+        raise HTTPException(503, "Database is not initialized.")
+
+    raw_bytes = await read_upload_bounded(file, max_bytes=5 * 1024 * 1024)
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            text = raw_bytes.decode("latin-1")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(400, f"Could not decode CSV file: {exc}") from exc
+
+    text = text.strip()
+    if not text:
+        raise HTTPException(400, "CSV file is empty.")
+
+    sample = text[:4096]
+    delimiter = ";" if sample.count(";") > sample.count(",") else ","
+    reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+    if not reader.fieldnames:
+        raise HTTPException(400, "CSV file has no header row.")
+
+    norm_headers = {(h or "").strip().lower(): h for h in reader.fieldnames if h}
+    if "sku_id" not in norm_headers or "packaging_type" not in norm_headers:
+        raise HTTPException(
+            400,
+            "CSV must include 'sku_id' and 'packaging_type' columns (export the template CSV first).",
+        )
+
+    parsed_rows: list[dict] = []
+    for raw_row in reader:
+        lowered = {(k or "").strip().lower(): (v if v is not None else "") for k, v in raw_row.items()}
+        if not any(v.strip() for v in lowered.values()):
+            continue
+        parsed_rows.append(
+            {
+                "sku_id": lowered.get("sku_id", ""),
+                "packaging_type": lowered.get("packaging_type", ""),
+                "external_id": lowered.get("external_id"),
+                "display_name": lowered.get("display_name") or lowered.get("designation"),
+                "metadata_reviewed": lowered.get("metadata_reviewed"),
+            }
+        )
+
+    if not parsed_rows:
+        raise HTTPException(400, "CSV contains no data rows.")
+
+    # Ensure every existing disk SKU is present in DB before matching.
+    for disk_row in list_catalog_skus(GALLERY_ROOT, app_db=app_db):
+        if not disk_row.get("external_id"):
+            app_db.ensure_sku(disk_row["sku_id"], disk_row["packaging_type"])
+
+    try:
+        result = await anyio.to_thread.run_sync(
+            lambda: app_db.bulk_update_sku_metadata(parsed_rows, dry_run=dry_run)
+        )
+    except DbError as exc:
+        raise HTTPException(400, str(exc))
+
+    if not dry_run and result.get("ok") and result.get("updated", 0) > 0:
+        pipeline = pipeline_of(request)
+        if pipeline is not None:
+            await anyio.to_thread.run_sync(pipeline.refresh_snapshot)
+    return result
 
 
 @router.get("/skus/{packaging}/{sku_id}")
@@ -329,23 +442,31 @@ def sku_detail(request: Request, packaging: str, sku_id: str) -> dict:
     if not sku_dir.is_dir():
         raise HTTPException(404, "SKU not found.")
     images = [image_info(path, packaging, sku_id) for path in list_sku_images(sku_dir)]
+    app_db = db_of(request)
+    db_map: dict[tuple[str, str], dict] = {}
+    if app_db is not None:
+        for r in app_db.list_skus():
+            db_map[(r["packaging_type"], r["sku_id"])] = r
     neighbors: list[dict] = []
     pipeline = pipeline_of(request)
     if pipeline is not None:
-        neighbors = [
-            {
-                **row,
-                "image_url": url_from_entry_path(row.get("match_path")),
-            }
-            for row in pipeline.neighbors_of(sku_id, packaging)
-        ]
-    app_db = db_of(request)
+        for row in pipeline.neighbors_of(sku_id, packaging):
+            n_info = db_map.get((row["packaging_type"], row["sku_id"]))
+            neighbors.append(
+                {
+                    **row,
+                    "display_name": n_info["display_name"] if n_info else None,
+                    "external_id": n_info["external_id"] if n_info else None,
+                    "image_url": url_from_entry_path(row.get("match_path")),
+                }
+            )
     db_sku = app_db.ensure_sku(sku_id, packaging) if app_db is not None else None
     return {
         "sku_id": sku_id,
         "packaging_type": packaging,
         "external_id": db_sku["external_id"] if db_sku else None,
         "display_name": db_sku["display_name"] if db_sku else None,
+        "metadata_reviewed": bool(db_sku.get("metadata_reviewed", False)) if db_sku else False,
         "n_images": len(images),
         "flags": flags_for(len(images)),
         "images": images,

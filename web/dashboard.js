@@ -23,6 +23,7 @@
   };
 
   const FLAG_INFO = {
+    unreviewed: ["info", "needs review"],
     single: ["bad", "1 image"],
     few: ["warn", "< 3 images"],
     empty: ["bad", "empty folder"],
@@ -35,19 +36,58 @@
 
   const state = {
     overview: null,
+    metaByKey: new Map(),
+    metaBySku: new Map(),
     sim: null,
     simByKey: new Map(),
     search: "",
     pack: "all",
     flag: "all",
-    sortKey: "sku_id",
+    sortKey: "display_name",
     sortDir: 1,
     expanded: new Set(),
     minGood: 3,
     reports: null,
     reportKind: "all",
     reportReason: "all",
+    csvFile: null,
+    csvPreviewOk: false,
   };
+
+  function rebuildMetaMaps(o) {
+    state.metaByKey = new Map();
+    state.metaBySku = new Map();
+    for (const r of o?.skus || []) {
+      const m = {
+        display_name: r.display_name || r.sku_id,
+        external_id: r.external_id || "",
+        metadata_reviewed: Boolean(r.metadata_reviewed),
+      };
+      state.metaByKey.set(key(r), m);
+      if (!state.metaBySku.has(r.sku_id)) state.metaBySku.set(r.sku_id, m);
+    }
+  }
+
+  function labelFor(skuId, packaging, fallbackDisplay) {
+    if (fallbackDisplay) return fallbackDisplay;
+    if (!skuId) return "";
+    if (packaging) {
+      const hit = state.metaByKey.get(`${packaging}/${skuId}`);
+      if (hit?.display_name) return hit.display_name;
+    }
+    const anyHit = state.metaBySku.get(skuId);
+    return anyHit?.display_name || skuId;
+  }
+
+  function extFor(skuId, packaging, fallbackExt) {
+    if (fallbackExt) return fallbackExt;
+    if (!skuId) return "";
+    if (packaging) {
+      const hit = state.metaByKey.get(`${packaging}/${skuId}`);
+      if (hit?.external_id) return hit.external_id;
+    }
+    return state.metaBySku.get(skuId)?.external_id || "";
+  }
 
   async function getJSON(url) {
     const res = await fetch(url);
@@ -93,6 +133,8 @@
         `${num(o.duplicates.counts.eval_overlap)} eval crops copy a gallery photo`, dup ? "bad" : "ok"),
       kpi(k.imbalance_ratio == null ? "-" : `${k.imbalance_ratio}x`, "Imbalance (max / median)",
         "largest SKU vs typical SKU", k.imbalance_ratio > 5 ? "warn" : "ok"),
+      kpi(num(k.unreviewed_metadata ?? 0), "Needs ID / designation review",
+        "auto-generated defaults not yet edited", (k.unreviewed_metadata ?? 0) ? "warn" : "ok"),
       kpi(idx.exists ? (idx.stale ? "Stale" : "Fresh") : "Missing", "Gallery index",
         idx.exists
           ? `${num(idx.num_vectors)} vectors &middot; ${esc(idx.model || "")}`
@@ -162,10 +204,14 @@
   }
 
   function pairCard(p) {
-    const side = (s) => `<div class="pair-side">
+    const side = (s) => {
+      const name = labelFor(s.sku_id, s.packaging_type, s.display_name);
+      const ext = extFor(s.sku_id, s.packaging_type, s.external_id);
+      return `<div class="pair-side">
         ${s.image_url ? `<a href="${s.image_url}" target="_blank" rel="noopener"><img loading="lazy" src="${s.image_url}" alt=""></a>` : ""}
-        <div class="sku">${esc(s.sku_id)}</div>
-        <div class="meta">${esc(s.packaging_type)} &middot; ${s.n_images} img</div></div>`;
+        <div class="sku">${esc(name)}</div>
+        <div class="meta">${esc(s.packaging_type)} &middot; ${s.n_images} img${ext ? ` <span class="ext-badge">${esc(ext)}</span>` : ""}</div></div>`;
+    };
     return `<div class="pair">${side(p.a)}
       <div class="pair-score ${simClass(p.similarity)}">${pct(p.similarity)}<small>similar</small></div>
       ${side(p.b)}</div>`;
@@ -175,8 +221,8 @@
     const top = s.pairs[0];
     $("sim-headline").innerHTML = top
       ? `<span class="big">${pct(top.similarity)}</span>
-         <b>${esc(top.a.packaging_type)}/${esc(top.a.sku_id)}</b> vs
-         <b>${esc(top.b.packaging_type)}/${esc(top.b.sku_id)}</b>
+         <b>${esc(labelFor(top.a.sku_id, top.a.packaging_type, top.a.display_name))}</b> vs
+         <b>${esc(labelFor(top.b.sku_id, top.b.packaging_type, top.b.display_name))}</b>
          <span class="muted"> &mdash; the two most alike different SKUs in the gallery</span>`
       : "No pairs match these filters.";
 
@@ -250,21 +296,29 @@
     const q = state.search.trim().toLowerCase();
     let rows = state.overview.skus.filter((r) => {
       if (state.pack !== "all" && r.packaging_type !== state.pack) return false;
-      if (q && !r.sku_id.toLowerCase().includes(q)) return false;
+      if (q) {
+        const hay = `${r.display_name || ""} ${r.external_id || ""} ${r.sku_id || ""} ${r.packaging_type || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       if (state.flag !== "all" && !flagsOf(r).includes(state.flag)) return false;
       return true;
     });
     const k = state.sortKey;
     const val = (r) => {
       if (k === "nearest_sim") return nearestOf(r)?.nearest_sim ?? -1;
-      if (k === "nearest_sku") return nearestOf(r)?.nearest_sku ?? "";
+      if (k === "nearest_sku") {
+        const n = nearestOf(r);
+        return n ? labelFor(n.nearest_sku, n.nearest_packaging, n.nearest_display_name).toLowerCase() : "";
+      }
+      if (k === "display_name") return (r.display_name || r.sku_id || "").toLowerCase();
+      if (k === "external_id") return (r.external_id || "").toLowerCase();
       return r[k];
     };
     rows = rows.slice().sort((a, b) => {
       const x = val(a), y = val(b);
       if (x < y) return -1 * state.sortDir;
       if (x > y) return 1 * state.sortDir;
-      return a.sku_id.localeCompare(b.sku_id);
+      return (a.display_name || a.sku_id).localeCompare(b.display_name || b.sku_id);
     });
     return rows;
   }
@@ -290,27 +344,95 @@
     for (const r of rows) {
       const n = nearestOf(r);
       const sim = n?.nearest_sim;
-      out.push(`<tr class="row" data-key="${esc(key(r))}">
-        <td class="sku-name">${esc(r.sku_id)}</td>
+      const nearestLabel = n ? labelFor(n.nearest_sku, n.nearest_packaging, n.nearest_display_name) : null;
+      out.push(`<tr class="row" data-key="${esc(key(r))}" data-sku="${esc(r.sku_id)}" data-pack="${esc(r.packaging_type)}">
+        <td>
+          <input type="text" class="inline-edit-input inline-display-input" value="${esc(r.display_name || r.sku_id)}" data-orig="${esc(r.display_name || r.sku_id)}" aria-label="Designation for ${esc(r.sku_id)}" />
+          <div class="sku-folder-sub">folder: ${esc(r.sku_id)}</div>
+        </td>
+        <td>
+          <input type="text" class="inline-edit-input inline-ext-input" value="${esc(r.external_id || "")}" data-orig="${esc(r.external_id || "")}" aria-label="External ID for ${esc(r.sku_id)}" />
+        </td>
         <td>${esc(r.packaging_type)}</td>
-        <td>${countCell(r.n_images)}</td>
-        <td>${countCell(r.n_eval)}</td>
-        <td class="sku-name">${n ? esc(n.nearest_packaging + "/" + n.nearest_sku) : '<span class="muted">run similarity</span>'}</td>
+        <td class="expand-trigger" title="Click to view gallery &amp; eval photos">${countCell(r.n_images)}</td>
+        <td class="expand-trigger" title="Click to view gallery &amp; eval photos">${countCell(r.n_eval)}</td>
+        <td>${nearestLabel ? esc(nearestLabel) : '<span class="muted">run similarity</span>'}</td>
         <td>${sim == null ? "-" : `<span class="sim-val ${simClass(sim)}">${pct(sim)}</span>`}</td>
         <td>${flagsOf(r).map((f) => `<span class="flag ${FLAG_INFO[f][0]}">${FLAG_INFO[f][1]}</span>`).join("")}</td>
+        <td><button type="button" class="btn btn-primary btn-sm row-save-btn" disabled>Save</button></td>
       </tr>`);
       if (state.expanded.has(key(r))) {
-        out.push(`<tr class="detail"><td colspan="7">
+        out.push(`<tr class="detail"><td colspan="9">
           ${thumbs(`Gallery images (${r.images.length})`, r.images)}
           ${thumbs(`Eval crops (${r.eval_images.length})`, r.eval_images)}</td></tr>`);
       }
     }
-    $("sku-body").innerHTML = out.join("") || `<tr><td colspan="7" class="muted" style="padding:16px">No SKUs match.</td></tr>`;
+    $("sku-body").innerHTML = out.join("") || `<tr><td colspan="9" class="muted" style="padding:16px">No SKUs match.</td></tr>`;
 
     document.querySelectorAll("#sku-table th[data-sort]").forEach((th) => {
       th.classList.toggle("sorted", th.dataset.sort === state.sortKey);
       th.classList.toggle("desc", th.dataset.sort === state.sortKey && state.sortDir < 0);
     });
+  }
+
+  function showSkuSaveStatus(msg, isError) {
+    const el = $("sku-save-status");
+    if (!el) return;
+    if (!msg) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    el.className = isError ? "dash-status error" : "dash-status";
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+
+  async function saveInlineRow(tr) {
+    const skuId = tr.dataset.sku;
+    const pack = tr.dataset.pack;
+    const dispInput = tr.querySelector(".inline-display-input");
+    const extInput = tr.querySelector(".inline-ext-input");
+    const btn = tr.querySelector(".row-save-btn");
+    const display_name = dispInput.value.trim();
+    const external_id = extInput.value.trim();
+    if (!display_name || !external_id) {
+      showSkuSaveStatus("Designation and External ID cannot be empty.", true);
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = "Saving…";
+    showSkuSaveStatus("");
+    try {
+      const res = await fetch(
+        `/api/catalog/skus/${encodeURIComponent(pack)}/${encodeURIComponent(skuId)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ display_name, external_id }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || res.statusText);
+      const row = state.overview.skus.find((r) => r.sku_id === skuId && r.packaging_type === pack);
+      if (row) {
+        row.display_name = data.display_name || display_name;
+        row.external_id = data.external_id || external_id;
+        row.metadata_reviewed = true;
+        row.flags = (row.flags || []).filter((f) => f !== "unreviewed");
+      }
+      state.overview.kpis.unreviewed_metadata = state.overview.skus.filter((r) => !r.metadata_reviewed).length;
+      rebuildMetaMaps(state.overview);
+      renderKpis(state.overview);
+      renderTable();
+      if (state.reports) renderReports();
+      if (state.sim) renderSimilarity(state.sim);
+      showSkuSaveStatus(`Saved "${row ? row.display_name : display_name}" (${row ? row.external_id : external_id}).`, false);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = "Save";
+      showSkuSaveStatus(`Could not save: ${err.message}`, true);
+    }
   }
 
   function renderChips() {
@@ -338,7 +460,7 @@
         <div class="q-files">${g.files.map((f) => `<a class="q-file" href="${f.url}" target="_blank" rel="noopener">
           <img loading="lazy" src="${f.url}" alt="">
           <div class="where">${where[f.where]}</div>
-          <div class="sku">${f.sku_id ? esc(f.packaging_type + "/" + f.sku_id) : "-"}</div>
+          <div class="sku">${f.sku_id ? esc(labelFor(f.sku_id, f.packaging_type, f.display_name)) : "-"}</div>
           <div class="muted">${esc(f.name)}</div></a>`).join("")}</div></div>`;
     }).join("");
 
@@ -350,7 +472,7 @@
     const tiny = o.tiny.length
       ? `<div class="q-section-title">Tiny gallery images (short side &lt; 64 px)</div>
          <div class="q-files">${o.tiny.map((t) => `<a class="q-file" href="${t.url}" target="_blank" rel="noopener">
-           <img loading="lazy" src="${t.url}" alt=""><div class="sku">${esc(t.packaging_type + "/" + t.sku_id)}</div>
+           <img loading="lazy" src="${t.url}" alt=""><div class="sku">${esc(labelFor(t.sku_id, t.packaging_type, t.display_name))}</div>
            <div class="muted">${t.w}x${t.h}</div></a>`).join("")}</div>`
       : "";
     $("quality").innerHTML =
@@ -374,14 +496,16 @@
       if (s.total_detections == null) return "";
       return `${s.total_detections} detections \u00b7 ${s.recognized ?? 0} recognized \u00b7 ${s.unknown ?? 0} unknown`;
     }
-    const sku = p.sku_id
+    const dispName = p.sku_id ? labelFor(p.sku_id, p.packaging, p.display_name) : null;
+    const sku = dispName
       ? p.status === "recognized"
-        ? `${p.sku_id} \u00b7 ${p.packaging || "?"}`
-        : `unknown \u00b7 best ${p.sku_id}`
+        ? `${dispName} \u00b7 ${p.packaging || "?"}`
+        : `unknown \u00b7 best ${dispName}`
       : (p.status || "unknown");
     const sim = p.similarity != null ? ` \u00b7 sim ${Number(p.similarity).toFixed(2)}` : "";
+    const expLabel = r.expected_sku ? labelFor(r.expected_sku, r.expected_packaging) : "";
     const expected = r.expected_sku
-      ? `<div class="report-line">Expected: <b>${esc(r.expected_sku)}</b>${r.expected_packaging ? " \u00b7 " + esc(r.expected_packaging) : ""}</div>`
+      ? `<div class="report-line">Expected: <b>${esc(expLabel)}</b>${r.expected_packaging ? " \u00b7 " + esc(r.expected_packaging) : ""}</div>`
       : "";
     return `Model: <b>${esc(sku)}</b>${esc(sim)}${expected}`;
   }
@@ -768,6 +892,7 @@
     try {
       const o = await getJSON("/api/dashboard/overview");
       state.overview = o;
+      rebuildMetaMaps(o);
       state.minGood = o.min_good_images;
       status.classList.add("hidden");
       $("generated").textContent = `updated ${o.generated_at.replace("T", " ")}`;
@@ -805,7 +930,10 @@
     const th = e.target.closest("th[data-sort]");
     if (!th) return;
     if (state.sortKey === th.dataset.sort) state.sortDir *= -1;
-    else { state.sortKey = th.dataset.sort; state.sortDir = th.dataset.sort === "sku_id" || th.dataset.sort === "packaging_type" ? 1 : -1; }
+    else {
+      state.sortKey = th.dataset.sort;
+      state.sortDir = ["display_name", "external_id", "sku_id", "packaging_type"].includes(th.dataset.sort) ? 1 : -1;
+    }
     renderTable();
   });
   $("report-kind-chips").addEventListener("click", (e) => {
@@ -825,14 +953,134 @@
     if (card) deleteReport(card.dataset.id);
   });
 
+  $("sku-body").addEventListener("input", (e) => {
+    if (!e.target.classList.contains("inline-edit-input")) return;
+    const tr = e.target.closest("tr.row");
+    if (!tr) return;
+    const disp = tr.querySelector(".inline-display-input");
+    const ext = tr.querySelector(".inline-ext-input");
+    const dirty = disp.value.trim() !== disp.dataset.orig || ext.value.trim() !== ext.dataset.orig;
+    tr.classList.toggle("row-dirty", dirty);
+    const btn = tr.querySelector(".row-save-btn");
+    if (btn) btn.disabled = !dirty;
+  });
+
+  $("sku-body").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || !e.target.classList.contains("inline-edit-input")) return;
+    e.preventDefault();
+    const tr = e.target.closest("tr.row");
+    if (tr && !tr.querySelector(".row-save-btn")?.disabled) saveInlineRow(tr);
+  });
+
   $("sku-body").addEventListener("click", (e) => {
-    if (e.target.closest("a")) return;
+    const saveBtn = e.target.closest(".row-save-btn");
+    if (saveBtn) {
+      const tr = saveBtn.closest("tr.row");
+      if (tr) saveInlineRow(tr);
+      return;
+    }
+    if (e.target.closest("a, input, button, select")) return;
     const tr = e.target.closest("tr.row");
     if (!tr) return;
     const k = tr.dataset.key;
     if (state.expanded.has(k)) state.expanded.delete(k); else state.expanded.add(k);
     renderTable();
   });
+
+  // ------------------------------------------------------------ CSV Bulk Import Modal
+  function setCsvModal(open) {
+    $("csv-modal").classList.toggle("hidden", !open);
+    if (!open) {
+      state.csvFile = null;
+      state.csvPreviewOk = false;
+      $("csv-file-input").value = "";
+      $("csv-preview-btn").disabled = true;
+      $("csv-apply-btn").disabled = true;
+      $("csv-preview-body").classList.add("hidden");
+      $("csv-preview-body").innerHTML = "";
+      $("csv-status").classList.add("hidden");
+    }
+  }
+
+  async function runCsvImport(dryRun) {
+    if (!state.csvFile) return;
+    const status = $("csv-status");
+    const preview = $("csv-preview-body");
+    status.className = "dash-status";
+    status.textContent = dryRun ? "Validating CSV…" : "Applying bulk import…";
+    status.classList.remove("hidden");
+    $("csv-preview-btn").disabled = true;
+    $("csv-apply-btn").disabled = true;
+
+    const body = new FormData();
+    body.append("file", state.csvFile);
+    try {
+      const res = await fetch(`/api/catalog/metadata/import-csv?dry_run=${dryRun ? "true" : "false"}`, {
+        method: "POST",
+        body,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || res.statusText);
+
+      if (!data.ok && data.errors?.length) {
+        state.csvPreviewOk = false;
+        status.className = "dash-status error";
+        status.textContent = `Found ${data.errors.length} error(s). Fix the CSV and preview again — nothing was saved.`;
+        preview.innerHTML = `<ul class="csv-err-list">${data.errors
+          .map((e) => `<li>Row ${e.row || "?"} (${esc(e.packaging_type || "")}/${esc(e.sku_id || "")}): ${esc(e.error)}</li>`)
+          .join("")}</ul>`;
+        preview.classList.remove("hidden");
+        return;
+      }
+
+      if (dryRun) {
+        state.csvPreviewOk = (data.updated || 0) > 0;
+        status.textContent = data.updated
+          ? `Ready to update ${data.updated} SKU(s) (${data.unchanged} unchanged). Review below and click Apply import.`
+          : `No changes detected (${data.unchanged} SKU(s) already match).`;
+        if (data.changes?.length) {
+          preview.innerHTML = `<table class="csv-preview-table">
+            <thead><tr><th>Folder</th><th>External ID</th><th>Designation</th></tr></thead>
+            <tbody>${data.changes
+              .map(
+                (c) => `<tr>
+                  <td><code>${esc(c.packaging_type)}/${esc(c.sku_id)}</code></td>
+                  <td>${c.old_external_id !== c.external_id ? `<span class="muted">${esc(c.old_external_id)}</span> &rarr; <b>${esc(c.external_id)}</b>` : esc(c.external_id)}</td>
+                  <td>${c.old_display_name !== c.display_name ? `<span class="muted">${esc(c.old_display_name)}</span> &rarr; <b>${esc(c.display_name)}</b>` : esc(c.display_name)}</td>
+                </tr>`
+              )
+              .join("")}</tbody></table>`;
+          preview.classList.remove("hidden");
+        } else {
+          preview.classList.add("hidden");
+        }
+        $("csv-apply-btn").disabled = !state.csvPreviewOk;
+      } else {
+        setCsvModal(false);
+        await load();
+        showSkuSaveStatus(`Imported ${data.updated} SKU metadata update(s) successfully.`, false);
+      }
+    } catch (err) {
+      status.className = "dash-status error";
+      status.textContent = `CSV error: ${err.message}`;
+    } finally {
+      $("csv-preview-btn").disabled = !state.csvFile;
+    }
+  }
+
+  $("csv-import-btn").addEventListener("click", () => setCsvModal(true));
+  $("csv-modal-close").addEventListener("click", () => setCsvModal(false));
+  $("csv-cancel-btn").addEventListener("click", () => setCsvModal(false));
+  $("csv-modal").addEventListener("click", (e) => { if (e.target.id === "csv-modal") setCsvModal(false); });
+  $("csv-file-input").addEventListener("change", (e) => {
+    state.csvFile = e.target.files?.[0] || null;
+    state.csvPreviewOk = false;
+    $("csv-preview-btn").disabled = !state.csvFile;
+    $("csv-apply-btn").disabled = true;
+    if (state.csvFile) runCsvImport(true);
+  });
+  $("csv-preview-btn").addEventListener("click", () => runCsvImport(true));
+  $("csv-apply-btn").addEventListener("click", () => runCsvImport(false));
 
   load();
 })();

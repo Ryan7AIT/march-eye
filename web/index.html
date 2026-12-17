@@ -14,7 +14,7 @@
       <span class="brand-dot"></span>
       Shelf Recognition
     </div>
-    <span class="brand-sub">YOLO detection &middot; CLIP + FAISS SKU matching</span>
+    <span class="brand-sub">SKU matching & deteaction</span>
     <nav class="topbar-nav">
       <a class="nav-link" href="catalog.html">Catalog</a>
       <a class="nav-link" href="dashboard.html">Data dashboard</a>
@@ -69,11 +69,13 @@
         <p class="card-sub">
           <span class="legend legend-green"></span> recognized SKU
           <span class="legend legend-orange"></span> unknown product
+          &middot; hover a box to see its product, click to jump to its crop
         </p>
         <p id="shelf-filter-note" class="shelf-filter-note hidden"></p>
         <a id="annotated-link" class="shelf-stage" target="_blank" rel="noopener">
           <img id="annotated-img" class="annotated-img" alt="Annotated shelf photo" />
           <canvas id="box-canvas" class="box-canvas"></canvas>
+          <div id="shelf-tooltip" class="shelf-tooltip hidden" role="tooltip" aria-hidden="true"></div>
         </a>
         <p id="report-shelf-status" class="report-status hidden"></p>
       </div>
@@ -107,8 +109,9 @@
         </div>
 
         <div id="tab-catalog" class="tab-panel hidden">
-          <p class="card-sub">Facing counts on this shelf. Click a SKU to filter crops.</p>
-          <input id="catalog-search" class="catalog-search" type="search" placeholder="Search catalog SKUs&hellip;" />
+          <p class="card-sub">Facing counts on this shelf. Click a product to filter crops.</p>
+          <input id="catalog-search" class="catalog-search" type="search"
+            placeholder="Search designation or external ID&hellip;" />
           <div id="gallery-list" class="gallery-list"></div>
           <button type="button" id="unknown-summary" class="unknown-summary"></button>
         </div>
@@ -135,12 +138,13 @@
       <p class="report-label">What went wrong?</p>
       <div id="report-reasons" class="report-reasons"></div>
       <label id="report-expected-wrap" class="report-field hidden">
-        <span>Correct SKU (optional)</span>
-        <input id="report-expected-sku" type="text" spellcheck="false" placeholder="e.g. ramy_125l_orange" />
+        <span>Correct product (optional)</span>
+        <input id="report-expected-sku" type="text" spellcheck="false" placeholder="e.g. Ramy Orange 1.25L" />
       </label>
       <label class="report-field">
         <span>Note (optional, required for Other)</span>
-        <textarea id="report-note" rows="3" maxlength="2000" placeholder="Anything that will help when you review this later"></textarea>
+        <textarea id="report-note" rows="3" maxlength="2000"
+          placeholder="Anything that will help when you review this later"></textarea>
       </label>
       <p id="report-modal-error" class="error hidden"></p>
       <div class="modal-actions">

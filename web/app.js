@@ -36,6 +36,7 @@ let productFilter = null;
 let cropFilter = "all";
 let reviewTab = "crops";
 let catalogQuery = "";
+let hoveredDetId = null;
 
 const PACKAGING_TYPES = ["bottle", "can", "carton"];
 const NEW_SKU_VALUE = "__new__";
@@ -164,6 +165,8 @@ function renderResults(data) {
   cropFilter = "all";
   reviewTab = "crops";
   catalogQuery = "";
+  hoveredDetId = null;
+  hideShelfTooltip();
   const catalogSearch = document.getElementById("catalog-search");
   if (catalogSearch) catalogSearch.value = "";
   showSaveStatus("");
@@ -207,16 +210,53 @@ function renderStats() {
     : "No unmatched products.";
 }
 
+function skuMetaOf(skuId, packaging) {
+  if (!skuId) return null;
+  if (packaging) {
+    const exact = skuCatalog.find((s) => s.sku_id === skuId && s.packaging_type === packaging);
+    if (exact) return exact;
+    const gal = lastGallery.find((g) => g.sku_id === skuId && g.packaging_type === packaging);
+    if (gal) return gal;
+  }
+  return (
+    skuCatalog.find((s) => s.sku_id === skuId) ||
+    lastGallery.find((g) => g.sku_id === skuId) ||
+    null
+  );
+}
+
+function displayNameOf(skuId, packaging, directDisplay) {
+  if (directDisplay) return directDisplay;
+  if (!skuId) return "";
+  const m = skuMetaOf(skuId, packaging);
+  return (m && m.display_name) || skuId;
+}
+
+function extIdOf(skuId, packaging, directExt) {
+  if (directExt) return directExt;
+  if (!skuId) return "";
+  const m = skuMetaOf(skuId, packaging);
+  return (m && m.external_id) || "";
+}
+
+function slugifyDesignation(text) {
+  return String(text || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 64);
+}
+
 function renderGallery() {
   const galleryList = document.getElementById("gallery-list");
   const q = catalogQuery.trim().toLowerCase();
   const items = lastGallery.filter((g) => {
     if (g.count <= 0) return false;
     if (!q) return true;
-    return (
-      g.sku_id.toLowerCase().includes(q) ||
-      g.packaging_type.toLowerCase().includes(q)
-    );
+    const hay = `${displayNameOf(g.sku_id, g.packaging_type, g.display_name)} ${g.external_id || ""} ${g.sku_id} ${g.packaging_type}`.toLowerCase();
+    return hay.includes(q);
   });
   if (!items.length) {
     galleryList.innerHTML = `<p class="card-sub">No matching catalog SKUs with facings on this shelf.</p>`;
@@ -224,15 +264,17 @@ function renderGallery() {
   }
   galleryList.innerHTML = items
     .map((g) => {
+      const disp = displayNameOf(g.sku_id, g.packaging_type, g.display_name);
+      const ext = extIdOf(g.sku_id, g.packaging_type, g.external_id);
       return `
       <div class="gallery-item clickable"
            data-sku="${escapeAttr(g.sku_id)}"
            data-pack="${escapeAttr(g.packaging_type)}"
            role="button" tabindex="0">
-        <img class="gallery-thumb" src="${apiUrl(g.image_url)}" alt="${escapeAttr(g.sku_id)}" loading="lazy" />
+        <img class="gallery-thumb" src="${apiUrl(g.image_url)}" alt="${escapeAttr(disp)}" loading="lazy" />
         <div class="gallery-info">
-          <div class="gallery-sku">${escapeHtml(g.sku_id)}</div>
-          <div class="gallery-pack">${escapeHtml(g.packaging_type)}</div>
+          <div class="gallery-sku">${escapeHtml(disp)}</div>
+          <div class="gallery-pack">${escapeHtml(g.packaging_type)}${ext ? `<span class="ext-badge">${escapeHtml(ext)}</span>` : ""}</div>
         </div>
         <span class="count-badge">\u00d7 ${g.count}</span>
       </div>`;
@@ -295,7 +337,8 @@ function applyView() {
   const note = document.getElementById("shelf-filter-note");
   if (productFilter) {
     note.classList.remove("hidden");
-    note.innerHTML = `Showing <strong>${escapeHtml(productFilter.sku_id)}</strong> \u00b7 ${escapeHtml(productFilter.packaging)} <button type="button" id="clear-shelf-filter">Show all</button>`;
+    const filterName = displayNameOf(productFilter.sku_id, productFilter.packaging);
+    note.innerHTML = `Showing <strong>${escapeHtml(filterName)}</strong> \u00b7 ${escapeHtml(productFilter.packaging)} <button type="button" id="clear-shelf-filter">Show all</button>`;
   } else if (cropFilter === "unknown") {
     note.classList.remove("hidden");
     note.innerHTML = `Showing unknown products <button type="button" id="clear-shelf-filter">Show all</button>`;
@@ -321,18 +364,153 @@ function drawBoxes() {
   const img = document.getElementById("annotated-img");
   const canvas = document.getElementById("box-canvas");
   if (!img.naturalWidth) return;
-  canvas.width = img.naturalWidth;
-  canvas.height = img.naturalHeight;
+  if (canvas.width !== img.naturalWidth) canvas.width = img.naturalWidth;
+  if (canvas.height !== img.naturalHeight) canvas.height = img.naturalHeight;
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   const thick = Math.max(2, Math.round(Math.min(canvas.width, canvas.height) / 400));
+  const dets = filteredDetections();
+  let hoveredDet = null;
+
   ctx.lineWidth = thick;
-  for (const det of filteredDetections()) {
+  for (const det of dets) {
+    if (det.id === hoveredDetId) {
+      hoveredDet = det;
+      continue;
+    }
     const [x1, y1, x2, y2] = det.box;
     ctx.strokeStyle = det.status === "recognized" ? "rgb(80, 175, 76)" : "rgb(255, 152, 0)";
     ctx.strokeRect(x1 + thick / 2, y1 + thick / 2, x2 - x1 - thick, y2 - y1 - thick);
   }
+
+  if (hoveredDet) {
+    const [x1, y1, x2, y2] = hoveredDet.box;
+    const hiThick = Math.max(thick + 2, Math.round(thick * 1.9));
+    const isRec = hoveredDet.status === "recognized";
+    ctx.fillStyle = isRec ? "rgba(80, 175, 76, 0.20)" : "rgba(255, 152, 0, 0.22)";
+    ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+    ctx.lineWidth = hiThick;
+    ctx.strokeStyle = isRec ? "rgb(34, 197, 94)" : "rgb(249, 115, 22)";
+    ctx.strokeRect(x1 + hiThick / 2, y1 + hiThick / 2, x2 - x1 - hiThick, y2 - y1 - hiThick);
+  }
 }
+
+function hideShelfTooltip() {
+  const tip = document.getElementById("shelf-tooltip");
+  const stage = document.getElementById("annotated-link");
+  if (tip) {
+    tip.classList.add("hidden");
+    tip.setAttribute("aria-hidden", "true");
+  }
+  if (stage) stage.classList.remove("hovering-box");
+}
+
+function hitTestShelfDetection(clientX, clientY) {
+  const img = document.getElementById("annotated-img");
+  if (!img || !img.naturalWidth) return null;
+  const rect = img.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const ix = ((clientX - rect.left) / rect.width) * img.naturalWidth;
+  const iy = ((clientY - rect.top) / rect.height) * img.naturalHeight;
+  let best = null;
+  let bestArea = Infinity;
+  for (const det of filteredDetections()) {
+    const [x1, y1, x2, y2] = det.box;
+    if (ix >= x1 && ix <= x2 && iy >= y1 && iy <= y2) {
+      const area = (x2 - x1) * (y2 - y1);
+      if (area < bestArea) {
+        bestArea = area;
+        best = det;
+      }
+    }
+  }
+  return best;
+}
+
+function renderShelfTooltip(det, clientX, clientY) {
+  const tip = document.getElementById("shelf-tooltip");
+  const stage = document.getElementById("annotated-link");
+  if (!tip || !stage) return;
+
+  const dirty = isDirty(det);
+  const recognized = det.status === "recognized";
+  const pillClass = dirty ? "changed" : recognized ? "match" : "unknown";
+  const pillText = dirty ? "changed" : recognized ? "match" : "unknown";
+  const label = cropLabel(det);
+  const ext = recognized ? extIdOf(det.sku_id, det.packaging, det.external_id) : "";
+  const parts = [];
+  if (!recognized && det.reason) parts.push(det.reason);
+  if (det.similarity != null) parts.push(`sim ${(det.similarity * 100).toFixed(0)}%`);
+  if (det.det_conf != null) parts.push(`conf ${(det.det_conf * 100).toFixed(0)}%`);
+
+  tip.innerHTML = `
+    <div class="shelf-tooltip-head">
+      <span class="shelf-tooltip-pill ${pillClass}">${pillText}</span>
+      ${ext ? `<span class="shelf-tooltip-ext">${escapeHtml(ext)}</span>` : ""}
+    </div>
+    <div class="shelf-tooltip-name">${escapeHtml(label)}</div>
+    <div class="shelf-tooltip-meta">${escapeHtml(parts.join(" \u00b7 "))}</div>
+    <div class="shelf-tooltip-hint">Click to jump to crop</div>
+  `;
+  tip.classList.remove("hidden");
+  tip.setAttribute("aria-hidden", "false");
+  stage.classList.add("hovering-box");
+
+  const stageRect = stage.getBoundingClientRect();
+  const offset = 14;
+  let left = clientX - stageRect.left + offset;
+  let top = clientY - stageRect.top + offset;
+  const tipW = tip.offsetWidth || 220;
+  const tipH = tip.offsetHeight || 84;
+  if (left + tipW > stageRect.width - 8) {
+    left = Math.max(8, clientX - stageRect.left - tipW - offset);
+  }
+  if (top + tipH > stageRect.height - 8) {
+    top = Math.max(8, clientY - stageRect.top - tipH - offset);
+  }
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+}
+
+(function bindShelfHover() {
+  const stage = document.getElementById("annotated-link");
+  if (!stage) return;
+
+  stage.addEventListener("mousemove", (e) => {
+    const det = hitTestShelfDetection(e.clientX, e.clientY);
+    const nextId = det ? det.id : null;
+    if (nextId !== hoveredDetId) {
+      hoveredDetId = nextId;
+      drawBoxes();
+    }
+    if (det) {
+      renderShelfTooltip(det, e.clientX, e.clientY);
+    } else {
+      hideShelfTooltip();
+    }
+  });
+
+  stage.addEventListener("mouseleave", () => {
+    if (hoveredDetId !== null) {
+      hoveredDetId = null;
+      drawBoxes();
+    }
+    hideShelfTooltip();
+  });
+
+  stage.addEventListener("click", (e) => {
+    const det = hitTestShelfDetection(e.clientX, e.clientY);
+    if (!det) return;
+    e.preventDefault();
+    setReviewTab("crops");
+    const card = document.querySelector(`#crops-grid .crop-card[data-det-id="${det.id}"]`);
+    if (card) {
+      card.scrollIntoView({ behavior: "smooth", block: "center" });
+      card.classList.add("crop-flash");
+      setTimeout(() => card.classList.remove("crop-flash"), 1400);
+    }
+  });
+})();
 
 function selectProduct(sku, packaging) {
   if (
@@ -388,15 +566,21 @@ document.getElementById("results").addEventListener("click", (e) => {
 
 function cropLabel(d) {
   if (isDirty(d)) {
-    const { pack, sku, creating } = intendedAssignment(d);
-    const name = sku || (creating ? "new SKU" : "unassigned");
+    const { pack, sku, displayName, creating } = intendedAssignment(d);
+    const name = creating
+      ? displayName || sku || "new SKU"
+      : sku
+        ? displayNameOf(sku, pack)
+        : "unassigned";
     return pack ? `${name} \u00b7 ${pack}` : name;
   }
   const recognized = d.status === "recognized";
   if (recognized) {
-    return d.packaging ? `${d.sku_id} \u00b7 ${d.packaging}` : d.sku_id;
+    const disp = displayNameOf(d.sku_id, d.packaging, d.display_name);
+    return d.packaging ? `${disp} \u00b7 ${d.packaging}` : disp;
   }
-  return d.sku_id ? `unknown \u00b7 best ${d.sku_id}` : "unknown";
+  const best = d.sku_id ? displayNameOf(d.sku_id, d.packaging, d.best_display_name) : "";
+  return best ? `unknown \u00b7 best ${best}` : "unknown";
 }
 
 function editorPackaging(d) {
@@ -412,29 +596,41 @@ function detectionById(id) {
   return lastDetections.find((d) => d.id === id);
 }
 
-function skuNamesFor(packaging) {
-  const names = skuCatalog
-    .filter((s) => s.packaging_type === packaging)
-    .map((s) => s.sku_id);
-  const unique = [...new Set(names)].sort((a, b) => a.localeCompare(b));
-  return unique;
+function skuOptionsFor(packaging) {
+  const seen = new Map();
+  for (const s of skuCatalog) {
+    if (s.packaging_type !== packaging) continue;
+    if (!seen.has(s.sku_id)) {
+      seen.set(s.sku_id, {
+        sku_id: s.sku_id,
+        display_name: s.display_name || s.sku_id,
+        external_id: s.external_id || "",
+      });
+    }
+  }
+  return [...seen.values()].sort((a, b) => a.display_name.localeCompare(b.display_name));
 }
 
 function skuMenuHtml(packaging, query, selected) {
   const q = (query || "").trim().toLowerCase();
-  const names = skuNamesFor(packaging).filter(
-    (name) => !q || name.toLowerCase().includes(q)
-  );
+  const options = skuOptionsFor(packaging).filter((opt) => {
+    if (!q) return true;
+    return (
+      opt.display_name.toLowerCase().includes(q) ||
+      opt.external_id.toLowerCase().includes(q) ||
+      opt.sku_id.toLowerCase().includes(q)
+    );
+  });
   const items = [
     `<button type="button" class="sku-option sku-option-new${selected === NEW_SKU_VALUE ? " selected" : ""}" data-sku="${NEW_SKU_VALUE}">Create new SKU\u2026</button>`,
   ];
-  for (const name of names.slice(0, 80)) {
-    const sel = name === selected ? " selected" : "";
+  for (const opt of options.slice(0, 80)) {
+    const sel = opt.sku_id === selected ? " selected" : "";
     items.push(
-      `<button type="button" class="sku-option${sel}" data-sku="${escapeAttr(name)}">${escapeHtml(name)}</button>`
+      `<button type="button" class="sku-option${sel}" data-sku="${escapeAttr(opt.sku_id)}">${escapeHtml(opt.display_name)}${opt.external_id ? `<span class="sku-option-sub">${escapeHtml(opt.external_id)}</span>` : ""}</button>`
     );
   }
-  if (!names.length) {
+  if (!options.length) {
     items.push(`<div class="sku-empty">No SKU matches</div>`);
   }
   return items.join("");
@@ -460,13 +656,17 @@ function intendedAssignment(d) {
   const pack = editorPackaging(d);
   let sku = editorSku(d);
   const creating = sku === NEW_SKU_VALUE;
-  if (creating) sku = (d.editNewSku || "").trim();
-  return { pack, sku, creating };
+  const displayName = creating ? (d.editNewDisplay || "").trim() : "";
+  const externalId = creating ? (d.editNewExt || "").trim() : "";
+  if (creating) {
+    sku = (d.editNewSku || "").trim() || slugifyDesignation(displayName);
+  }
+  return { pack, sku, displayName, externalId, creating };
 }
 
 function isDirty(d) {
-  const { pack, sku, creating } = intendedAssignment(d);
-  if (creating) return Boolean(pack || sku || editorSku(d) === NEW_SKU_VALUE);
+  const { pack, sku, displayName, creating } = intendedAssignment(d);
+  if (creating) return Boolean(pack || sku || displayName || editorSku(d) === NEW_SKU_VALUE);
   const origSku = d.origStatus === "recognized" ? d.origSkuId || "" : "";
   const origPack = d.origStatus === "recognized" ? d.origPackaging || "" : "";
   if (!pack && !sku) return false;
@@ -482,6 +682,7 @@ function isReadyToSave(d) {
 function cropCardHtml(d) {
   const recognized = d.status === "recognized";
   const label = cropLabel(d);
+  const ext = recognized ? extIdOf(d.sku_id, d.packaging, d.external_id) : "";
   const sim =
     d.similarity != null ? `sim ${d.similarity.toFixed(2)} \u00b7 ` : "";
   const why = !recognized && d.reason ? `${d.reason} \u00b7 ` : "";
@@ -494,7 +695,7 @@ function cropCardHtml(d) {
     d.skuMenuOpen && d.editSkuQuery != null
       ? d.editSkuQuery
       : sku && sku !== NEW_SKU_VALUE
-        ? sku
+        ? displayNameOf(sku, pack, d.display_name)
         : "";
   let tagClass = "tag-unknown";
   let tagText = "unknown";
@@ -522,7 +723,7 @@ function cropCardHtml(d) {
     <div class="${cardClass}" data-det-id="${d.id}">
       <img class="crop-img" src="${apiUrl(d.crop_url)}" alt="${escapeAttr(label)}" loading="lazy" title="Click to enlarge" />
       <div class="crop-body">
-        <span class="tag ${tagClass}">${tagText}</span>
+        <span class="tag ${tagClass}">${tagText}</span>${ext ? `<span class="ext-badge">${escapeHtml(ext)}</span>` : ""}
         <div class="crop-label">${escapeHtml(label)}</div>
         <div class="crop-sim">${escapeHtml(why)}${escapeHtml(sim)}conf ${d.det_conf.toFixed(2)}</div>
         <div class="crop-editor">
@@ -531,16 +732,18 @@ function cropCardHtml(d) {
             <select class="crop-pack">${packagingOptionsHtml(pack)}</select>
           </label>
           <label class="crop-field">
-            <span>SKU</span>
+            <span>Product</span>
             <div class="sku-picker">
               <input class="sku-search" type="search" autocomplete="off" spellcheck="false"
-                     placeholder="${pack ? "Search SKU\u2026" : "Pick packaging first"}"
+                     placeholder="${pack ? "Search product or ID\u2026" : "Pick packaging first"}"
                      ${pack ? "" : " disabled"} value="${escapeAttr(searchValue)}" />
               <div class="sku-menu${d.skuMenuOpen ? "" : " hidden"}">${skuMenuHtml(pack, d.editSkuQuery || "", sku)}</div>
             </div>
           </label>
-          <input class="crop-new-sku${isNew ? "" : " hidden"}" type="text" spellcheck="false"
-                 placeholder="new_sku_folder" value="${escapeAttr(d.editNewSku || "")}" />
+          <input class="crop-new-sku crop-new-display${isNew ? "" : " hidden"}" type="text"
+                 placeholder="Product designation (e.g. Ifri Orange 1.25L)" value="${escapeAttr(d.editNewDisplay || "")}" />
+          <input class="crop-new-sku crop-new-ext${isNew ? "" : " hidden"}" type="text" spellcheck="false"
+                 placeholder="External ID / barcode (optional)" value="${escapeAttr(d.editNewExt || "")}" />
           ${dirty ? `<button type="button" class="crop-reset">Reset</button>` : ""}
           <button type="button" class="crop-report">${reportedCropIds.has(d.id) ? "Reported \u2014 report again" : "Report crop"}</button>
           <p class="crop-save-msg${d.saveError ? "" : " hidden"}">${escapeHtml(d.saveError || "")}</p>
@@ -642,6 +845,19 @@ document.getElementById("crops-grid").addEventListener("input", (e) => {
   const card = e.target.closest(".crop-card");
   const det = card ? detectionById(Number(card.dataset.detId)) : null;
   if (!det) return;
+  if (e.target.classList.contains("crop-new-display")) {
+    det.editNewDisplay = e.target.value;
+    det.editNewSku = slugifyDesignation(e.target.value);
+    applyLocalAssignment(det);
+    updateSaveBar();
+    return;
+  }
+  if (e.target.classList.contains("crop-new-ext")) {
+    det.editNewExt = e.target.value;
+    applyLocalAssignment(det);
+    updateSaveBar();
+    return;
+  }
   if (e.target.classList.contains("crop-new-sku")) {
     det.editNewSku = e.target.value;
     applyLocalAssignment(det);
@@ -748,11 +964,21 @@ async function loadSkus() {
   }
 }
 
-function upsertSkuCatalog(skuId, packagingType) {
-  const exists = skuCatalog.some(
+function upsertSkuCatalog(skuId, packagingType, displayName, externalId) {
+  const existing = skuCatalog.find(
     (s) => s.sku_id === skuId && s.packaging_type === packagingType
   );
-  if (!exists) skuCatalog.push({ sku_id: skuId, packaging_type: packagingType });
+  if (existing) {
+    if (displayName) existing.display_name = displayName;
+    if (externalId) existing.external_id = externalId;
+    return;
+  }
+  skuCatalog.push({
+    sku_id: skuId,
+    packaging_type: packagingType,
+    display_name: displayName || skuId,
+    external_id: externalId || "",
+  });
 }
 
 function cropNameFromUrl(url) {
@@ -792,13 +1018,17 @@ function recountGallery() {
     lastGallery.push({
       sku_id: skuId,
       packaging_type: packaging,
+      display_name: displayNameOf(skuId, packaging, det && det.display_name),
+      external_id: extIdOf(skuId, packaging, det && det.external_id),
       image_url: det ? det.crop_url : "",
       count: n,
     });
   }
   lastGallery.sort((a, b) => {
     if (b.count !== a.count) return b.count - a.count;
-    const skuCmp = a.sku_id.localeCompare(b.sku_id);
+    const skuCmp = displayNameOf(a.sku_id, a.packaging_type, a.display_name).localeCompare(
+      displayNameOf(b.sku_id, b.packaging_type, b.display_name)
+    );
     return skuCmp !== 0 ? skuCmp : a.packaging_type.localeCompare(b.packaging_type);
   });
 }
@@ -811,15 +1041,19 @@ function refreshAfterCorrection() {
 }
 
 function applyLocalAssignment(d) {
-  const { pack, sku } = intendedAssignment(d);
+  const { pack, sku, displayName, externalId, creating } = intendedAssignment(d);
   if (pack && sku) {
     d.sku_id = sku;
     d.packaging = pack;
+    d.display_name = creating ? displayName || sku : displayNameOf(sku, pack);
+    d.external_id = creating ? externalId || "" : extIdOf(sku, pack);
     d.status = "recognized";
     return;
   }
   d.sku_id = d.origSkuId;
   d.packaging = d.origPackaging;
+  d.display_name = displayNameOf(d.origSkuId, d.origPackaging);
+  d.external_id = extIdOf(d.origSkuId, d.origPackaging);
   d.status = d.origStatus;
 }
 
@@ -827,11 +1061,15 @@ function resetDetection(d) {
   d.editPackaging = d.origPackaging || "";
   d.editSku = d.origStatus === "recognized" ? d.origSkuId || "" : "";
   d.editNewSku = "";
+  d.editNewDisplay = "";
+  d.editNewExt = "";
   d.editSkuQuery = null;
   d.skuMenuOpen = false;
   d.saveError = "";
   d.sku_id = d.origSkuId;
   d.packaging = d.origPackaging;
+  d.display_name = displayNameOf(d.origSkuId, d.origPackaging);
+  d.external_id = extIdOf(d.origSkuId, d.origPackaging);
   d.status = d.origStatus;
 }
 
@@ -895,18 +1133,21 @@ async function saveDirtyCorrections() {
   let failed = 0;
 
   for (const det of ready) {
-    const { pack, sku } = intendedAssignment(det);
+    const { pack, sku, displayName, externalId, creating } = intendedAssignment(det);
     try {
+      const payload = {
+        request_id: lastRequestId,
+        det_id: det.id,
+        crop_name: det.crop_name || cropNameFromUrl(det.crop_url),
+        sku_id: sku,
+        packaging_type: pack,
+      };
+      if (creating && displayName) payload.display_name = displayName;
+      if (creating && externalId) payload.external_id = externalId;
       const resp = await fetch(`${API_BASE}/api/save-crop`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          request_id: lastRequestId,
-          det_id: det.id,
-          crop_name: det.crop_name || cropNameFromUrl(det.crop_url),
-          sku_id: sku,
-          packaging_type: pack,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
@@ -915,15 +1156,19 @@ async function saveDirtyCorrections() {
       det.status = "recognized";
       det.sku_id = data.sku_id;
       det.packaging = data.packaging_type;
+      det.display_name = data.display_name || displayName || data.sku_id;
+      det.external_id = data.external_id || externalId || "";
       det.origSkuId = data.sku_id;
       det.origPackaging = data.packaging_type;
       det.origStatus = "recognized";
       det.editPackaging = data.packaging_type;
       det.editSku = data.sku_id;
       det.editNewSku = "";
+      det.editNewDisplay = "";
+      det.editNewExt = "";
       det.saved = true;
       det.saveError = "";
-      upsertSkuCatalog(data.sku_id, data.packaging_type);
+      upsertSkuCatalog(data.sku_id, data.packaging_type, det.display_name, det.external_id);
       saved += 1;
     } catch (err) {
       det.saveError = err.message || "Save failed.";
@@ -1041,10 +1286,13 @@ function openReportModal(kind, det) {
   if (kind === "crop" && det) {
     document.getElementById("report-crop-img").src = apiUrl(det.crop_url);
     const pred = originalPrediction(det);
-    const sku = pred.sku_id
+    const predDisp = pred.sku_id
+      ? displayNameOf(pred.sku_id, pred.packaging, det.display_name || det.best_display_name)
+      : "";
+    const sku = predDisp
       ? pred.status === "recognized"
-        ? `${pred.sku_id} \u00b7 ${pred.packaging || "?"}`
-        : `unknown \u00b7 best ${pred.sku_id}`
+        ? `${predDisp} \u00b7 ${pred.packaging || "?"}`
+        : `unknown \u00b7 best ${predDisp}`
       : "unknown";
     const sim = pred.similarity != null ? ` \u00b7 sim ${pred.similarity.toFixed(2)}` : "";
     document.getElementById("report-crop-meta").textContent = `Model: ${sku}${sim}`;

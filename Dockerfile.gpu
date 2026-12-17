@@ -11,8 +11,11 @@ FROM runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
 
 WORKDIR /app
 
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements-gpu.txt /app/requirements-gpu.txt
-RUN pip install --no-cache-dir -r /app/requirements-gpu.txt runpod>=1.7.0 httpx>=0.27
+RUN pip install --no-cache-dir -r /app/requirements-gpu.txt "runpod>=1.7.0" "httpx>=0.27"
 
 COPY gpu_worker.py /app/gpu_worker.py
 COPY rp_handler.py /app/rp_handler.py

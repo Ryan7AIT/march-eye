@@ -42,8 +42,16 @@ New products are enrolled by inserting embeddings into the gallery — **no full
 
 ## Technical documentation
 
-- [Architecture overview](docs/architecture-overview.html) — system purpose, runtime flow, components, data lifecycle, and delivery status
-- [Implementation guide](docs/implementation-guide.html) — setup, training, gallery building, inference, APIs, operations, and important file structure
+Open **[`docs/index.html`](docs/index.html)** directly in any browser (zero build step, works offline via `file://` or HTTP) for the complete multi-page technical documentation portal:
+
+- [Overview (`docs/index.html`)](docs/index.html) — mental model, live production metrics (`2.61s` / 128 bottles), visual pipeline, and module hub
+- [System Architecture (`docs/architecture.html`)](docs/architecture.html) — split CPU VPS ↔ RunPod GPU topology, request lifecycle, lock-free snapshots, and `local|pod|serverless` modes
+- [ML & Counting Pipeline (`docs/ml-pipeline.html`)](docs/ml-pipeline.html) — 1-class YOLO, IoA dedup, DINOv3 BF16/SDPA, vectorized prototypes, and shelf-row size tie-breaker
+- [Database & Storage (`docs/data-storage.html`)](docs/data-storage.html) — 8-table SQLite WAL ER schema (`data/app.db`), editable `external_id`, and `local|s3|cold-storage` backends
+- [API & Security (`docs/api-security.html`)](docs/api-security.html) — dual auth, scoped API keys, hardening controls, and full `POST /api/analyze` JSON contract
+- [Codebase Map (`docs/codebase.html`)](docs/codebase.html) — interactive filterable directory of all Python modules, web UI scripts, and test suites
+- [Deploy & Performance (`docs/deployment.html`)](docs/deployment.html) — live `perf.jsonl` latency waterfall (`6.77s → 2.61s`), complete `.env` reference, SSH tunnel, and RunPod Serverless guide
+- [Roadmap & Contributing (`docs/contributing.html`)](docs/contributing.html) — local dev, 41-test suite, invariants, and prioritized improvement opportunities
 
 ## Current status
 

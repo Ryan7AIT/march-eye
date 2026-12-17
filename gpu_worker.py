@@ -322,18 +322,22 @@ class GpuEngine:
         return None
 
     def _warmup(self) -> None:
-        dummy = np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)
-        self.detector.predict(
-            source=dummy,
-            imgsz=self.imgsz,
-            conf=self.det_conf,
-            iou=self.det_iou,
-            max_det=self.max_det,
-            device=self.device,
-            half=self.yolo_half,
-            verbose=False,
-        )
-        self.embed_rgb_arrays([dummy[:128, :128]])
+        # Warm up square (1:1), portrait (3:4), and landscape (4:3) shapes so cuDNN
+        # pre-compiles FP16 kernels at startup instead of stalling the first real phone photo.
+        short = max(64, int(round(self.imgsz * 0.75)))
+        for h, w in ((self.imgsz, self.imgsz), (self.imgsz, short), (short, self.imgsz)):
+            dummy = np.zeros((h, w, 3), dtype=np.uint8)
+            self.detector.predict(
+                source=dummy,
+                imgsz=self.imgsz,
+                conf=self.det_conf,
+                iou=self.det_iou,
+                max_det=self.max_det,
+                device=self.device,
+                half=self.yolo_half,
+                verbose=False,
+            )
+        self.embed_rgb_arrays([np.zeros((128, 128, 3), dtype=np.uint8)])
         self._sync_cuda()
         logger.info(
             "Warmup complete: device=%s gpu=%s amp=%s attn=%s fast_prep=%s batch=%d canvas=%dx%d dim=%d",

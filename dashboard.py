@@ -29,13 +29,14 @@ from pathlib import Path
 from urllib.parse import quote
 
 import numpy as np
-from fastapi import APIRouter, FastAPI, HTTPException, Query
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from auth import configure_auth
 from catalog import router as catalog_router
+from db import AppDB, default_app_db_path, generate_clean_sku_metadata
 from reports import router as reports_router
 
 PACKAGING = ("bottle", "can", "carton")
@@ -332,7 +333,7 @@ def build_checks(k: dict, dup_counts: dict, index: dict, orphan_eval: list) -> l
     return out
 
 
-def build_overview() -> dict:
+def build_overview(app_db: AppDB | None = None) -> dict:
     gallery, empty = scan_sku_tree(GALLERY_ROOT)
     eval_all, eval_unknown = scan_eval()
     # Same population as the catalog: every SKU folder, including ones with no photos yet.
@@ -344,13 +345,44 @@ def build_overview() -> dict:
         if k not in gallery_keys
     ]
 
+    db_map: dict[tuple[str, str], dict] = {}
+    if app_db is not None:
+        for r in app_db.list_skus():
+            db_map[(r["sku_id"], r["packaging_type"])] = r
+
+    def meta_for(sku: str, pack: str) -> tuple[str, str, bool]:
+        info = db_map.get((sku, pack))
+        if info is not None:
+            return (
+                str(info["external_id"]),
+                str(info["display_name"]),
+                bool(info.get("metadata_reviewed", False)),
+            )
+        if app_db is not None:
+            created = app_db.ensure_sku(sku, pack)
+            db_map[(sku, pack)] = created
+            return (
+                str(created["external_id"]),
+                str(created["display_name"]),
+                bool(created.get("metadata_reviewed", False)),
+            )
+        defaults = generate_clean_sku_metadata(sku, pack)
+        return defaults["external_id"], defaults["display_name"], False
+
     dup_groups, dup_counts, flagged = find_duplicates(gallery, eval_all, eval_unknown)
+    for g in dup_groups:
+        for f in g["files"]:
+            if f.get("sku_id") and f.get("packaging_type"):
+                ext, disp, _ = meta_for(f["sku_id"], f["packaging_type"])
+                f["display_name"] = disp
+                f["external_id"] = ext
 
     rows: list[dict] = []
     tiny_items: list[dict] = []
     n_tiny = 0
     for key in sorted(gallery):
         sku, pack = key
+        ext_id, disp_name, reviewed = meta_for(sku, pack)
         paths = gallery[key]
         n_tiny_here = 0
         for p in paths:
@@ -362,6 +394,8 @@ def build_overview() -> dict:
                         {
                             "sku_id": sku,
                             "packaging_type": pack,
+                            "display_name": disp_name,
+                            "external_id": ext_id,
                             "name": p.name,
                             "w": info["w"],
                             "h": info["h"],
@@ -383,10 +417,15 @@ def build_overview() -> dict:
             flags.append("leak")
         if n_tiny_here:
             flags.append("tiny")
+        if not reviewed:
+            flags.append("unreviewed")
         rows.append(
             {
                 "sku_id": sku,
                 "packaging_type": pack,
+                "external_id": ext_id,
+                "display_name": disp_name,
+                "metadata_reviewed": reviewed,
                 "n_images": len(paths),
                 "n_eval": len(eval_paths),
                 "n_tiny": n_tiny_here,
@@ -396,19 +435,26 @@ def build_overview() -> dict:
             }
         )
     for sku, pack in empty:
+        ext_id, disp_name, reviewed = meta_for(sku, pack)
+        empty_flags = ["empty"]
+        if not reviewed:
+            empty_flags.append("unreviewed")
         rows.append(
             {
                 "sku_id": sku,
                 "packaging_type": pack,
+                "external_id": ext_id,
+                "display_name": disp_name,
+                "metadata_reviewed": reviewed,
                 "n_images": 0,
                 "n_eval": len(eval_known.get((sku, pack), [])),
                 "n_tiny": 0,
-                "flags": ["empty"],
+                "flags": empty_flags,
                 "images": [],
                 "eval_images": [],
             }
         )
-    rows.sort(key=lambda r: (r["packaging_type"], r["sku_id"]))
+    rows.sort(key=lambda r: (r["packaging_type"], (r["display_name"] or r["sku_id"]).lower()))
 
     image_counts = [r["n_images"] for r in rows]
     photo_counts = [c for c in image_counts if c > 0]
@@ -443,6 +489,7 @@ def build_overview() -> dict:
         "eval_coverage": (skus_with_eval / n_skus) if n_skus else 0.0,
         "n_eval_unknown": len(eval_unknown),
         "n_tiny": n_tiny,
+        "unreviewed_metadata": sum(1 for r in rows if not r.get("metadata_reviewed")),
         "by_packaging": by_pack,
     }
     index = index_health(gallery)
@@ -573,7 +620,12 @@ def similarity_core() -> dict:
     return core
 
 
-def build_similarity(top: int, same_packaging: bool, min_sim: float) -> dict:
+def build_similarity(
+    top: int,
+    same_packaging: bool,
+    min_sim: float,
+    app_db: AppDB | None = None,
+) -> dict:
     core = similarity_core()
     products = core["products"]
     best = core["best"]
@@ -590,6 +642,17 @@ def build_similarity(top: int, same_packaging: bool, min_sim: float) -> dict:
     idx = np.flatnonzero(keep)
     idx = idx[np.argsort(-values[idx])][:top]
 
+    db_map: dict[tuple[str, str], dict] = {}
+    if app_db is not None:
+        for r in app_db.list_skus():
+            db_map[(r["sku_id"], r["packaging_type"])] = r
+
+    def _sim_meta(sku: str, pack: str) -> tuple[str | None, str | None]:
+        info = db_map.get((sku, pack))
+        if info is not None:
+            return info["display_name"], info["external_id"]
+        return None, None
+
     pairs = []
     for t in idx:
         a, b = int(ai[t]), int(bi[t])
@@ -597,21 +660,41 @@ def build_similarity(top: int, same_packaging: bool, min_sim: float) -> dict:
         i, j = np.unravel_index(int(sub.argmax()), sub.shape)
         path_a = entries[int(members[a][i])]["image_path"]
         path_b = entries[int(members[b][j])]["image_path"]
+        disp_a, ext_a = _sim_meta(products[a][0], products[a][1])
+        disp_b, ext_b = _sim_meta(products[b][0], products[b][1])
         pairs.append(
             {
                 "a": {
                     "sku_id": products[a][0],
                     "packaging_type": products[a][1],
+                    "display_name": disp_a,
+                    "external_id": ext_a,
                     "n_images": len(members[a]),
                     "image_url": media_url(path_a),
                 },
                 "b": {
                     "sku_id": products[b][0],
                     "packaging_type": products[b][1],
+                    "display_name": disp_b,
+                    "external_id": ext_b,
                     "n_images": len(members[b]),
                     "image_url": media_url(path_b),
                 },
                 "similarity": round(float(values[t]), 4),
+            }
+        )
+    enriched_products = []
+    for p in core["per_product"]:
+        ndisp, next_id = (
+            _sim_meta(p["nearest_sku"], p["nearest_packaging"])
+            if p.get("nearest_sku") and p.get("nearest_packaging")
+            else (None, None)
+        )
+        enriched_products.append(
+            {
+                **p,
+                "nearest_display_name": ndisp,
+                "nearest_external_id": next_id,
             }
         )
     return {
@@ -619,7 +702,7 @@ def build_similarity(top: int, same_packaging: bool, min_sim: float) -> dict:
         "num_vectors": core["num_vectors"],
         "n_products": n,
         "pairs": pairs,
-        "products": core["per_product"],
+        "products": enriched_products,
         "hist": core["hist"],
         "summary": core["summary"],
     }
@@ -629,18 +712,32 @@ def build_similarity(top: int, same_packaging: bool, min_sim: float) -> dict:
 # Routes
 
 
+def _db_of(request: Request) -> AppDB | None:
+    existing = getattr(request.app.state, "db", None)
+    if existing is not None:
+        return existing
+    db_path = default_app_db_path()
+    if db_path.is_file():
+        db = AppDB(db_path)
+        db.ensure_initialized()
+        request.app.state.db = db
+        return db
+    return None
+
+
 @router.get("/overview")
-def overview() -> dict:
-    return build_overview()
+def overview(request: Request) -> dict:
+    return build_overview(app_db=_db_of(request))
 
 
 @router.get("/similarity")
 def similarity(
+    request: Request,
     top: int = Query(25, ge=1, le=200),
     same_packaging: bool = False,
     min_sim: float = Query(0.0, ge=-1.0, le=1.0),
 ) -> dict:
-    return build_similarity(top, same_packaging, min_sim)
+    return build_similarity(top, same_packaging, min_sim, app_db=_db_of(request))
 
 
 def load_benchmark(path: Path | None = None) -> dict:

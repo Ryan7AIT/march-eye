@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>API &amp; Security · AI Shelf Recognition Docs</title>
+  <meta name="description" content="Dual authentication, scoped API keys, security hardening controls, POST /api/analyze JSON contract, and complete REST endpoint reference." />
+  <link rel="stylesheet" href="assets/docs.css" />
+  <script src="assets/docs.js" defer></script>
+</head>
+<body>
+  <div id="docs-header"></div>
+
+  <div class="shell">
+    <nav class="sidebar" id="docs-sidebar" aria-label="Documentation navigation"></nav>
+
+    <main class="content">
+      <div class="breadcrumb">
+        <a href="index.html">Docs</a>
+        <span>/</span>
+        <span>API &amp; Security</span>
+      </div>
+      <span class="page-eyebrow">04 · Integration &amp; Access Control</span>
+      <h1>API &amp; Security</h1>
+      <p class="lede">
+        Integrators authenticate with revocable, least-privilege API keys restricted strictly to
+        shelf inference, while human operators use HttpOnly cookie sessions for catalog curation,
+        scan review, and analytics.
+      </p>
+
+      <h2 id="dual-auth">Dual Authentication &amp; Scoped API Keys</h2>
+      <p>
+        <code>auth.py</code> implements middleware protecting every route except <code>/login.html</code>,
+        <code>/api/auth/login</code>, and <code>/api/health</code>. Credentials never leave the server
+        in plaintext: passwords use salted <code>PBKDF2-HMAC-SHA256</code> and API keys store only
+        their <code>SHA-256</code> digest plus a short display prefix.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Credential Type</th>
+              <th>Transport</th>
+              <th>Allowed Routes</th>
+              <th>Blocked Routes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>API Key</strong> <code>scope=analyze</code></td>
+              <td><code>Authorization: Bearer sk_...</code> or <code>X-API-Key</code></td>
+              <td><code>POST /api/analyze</code>, <code>GET /api/health</code></td>
+              <td>HTTP <code>403</code> on all admin, catalog, scan archive, and auth routes</td>
+            </tr>
+            <tr>
+              <td><strong>API Key</strong> <code>scope=admin</code></td>
+              <td><code>Authorization: Bearer sk_...</code> or <code>X-API-Key</code></td>
+              <td>Full API automation (analyze, catalog, reconcile, stats, scans)</td>
+              <td>Session cookie management only</td>
+            </tr>
+            <tr>
+              <td><strong>Admin Session</strong></td>
+              <td><code>HttpOnly</code>, <code>SameSite=Lax</code> cookie</td>
+              <td>Full web UI + all REST endpoints</td>
+              <td>None (role-checked)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="code-block">
+        <div class="code-header">
+          <span>Manage Scoped API Keys via CLI (auth.py)</span>
+          <button type="button" class="copy-btn" data-copy-target="code">Copy</button>
+        </div>
+        <pre><code># Issue a least-privilege client key (plaintext printed ONCE)
+python auth.py create-key --name mobile-field-app --scope analyze
+
+# List active keys (shows prefix, scope, last_used_at)
+python auth.py list-keys
+
+# Immediately revoke a compromised key by ID
+python auth.py revoke-key 3</code></pre>
+      </div>
+
+      <h2 id="security-hardening">Security Hardening Controls</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Threat / Vector</th>
+              <th>Production Control</th>
+              <th>Where Enforced</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Default credential exposure</td>
+              <td>Zero hardcoded default users; bootstrap runs only when <code>users</code> table has 0 rows via explicit <code>SHELF_BOOTSTRAP_USER</code>/<code>PASSWORD</code> env vars.</td>
+              <td><code>auth.py</code></td>
+            </tr>
+            <tr>
+              <td>Rate-limit bypass via spoofed headers</td>
+              <td><code>X-Forwarded-For</code> is trusted <em>only</em> when the TCP peer is listed in <code>TRUSTED_PROXIES</code> (default <code>127.0.0.1,::1</code>).</td>
+              <td><code>auth.py</code></td>
+            </tr>
+            <tr>
+              <td>Memory exhaustion / giant uploads</td>
+              <td>Streaming 64&nbsp;KB chunk reader aborts immediately at <strong>25&nbsp;MB</strong> with HTTP <code>413</code> before allocating full buffers.</td>
+              <td><code>upload_utils.py</code></td>
+            </tr>
+            <tr>
+              <td>Decompression bombs (zipped 100 MP PNGs)</td>
+              <td><code>Image.MAX_IMAGE_PIXELS</code> guard + explicit dimension verification rejects &gt;<strong>40&nbsp;MP</strong> images with HTTP <code>400</code>.</td>
+              <td><code>upload_utils.py</code></td>
+            </tr>
+            <tr>
+              <td>Path traversal on catalog/crop paths</td>
+              <td>All resolved filesystem paths are validated via <code>Path.resolve().is_relative_to(root)</code>.</td>
+              <td><code>app.py</code>, <code>catalog.py</code>, <code>enroll.py</code></td>
+            </tr>
+            <tr>
+              <td>Cross-origin credential theft</td>
+              <td>Same-origin by default; optional allow-list via <code>CORS_ALLOWED_ORIGINS</code>.</td>
+              <td><code>app.py</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="analyze-api"><code>POST /api/analyze</code> Contract</h2>
+      <div class="endpoint">
+        <span class="method method-post">POST</span>
+        <span>/api/analyze</span>
+        <span class="badge badge-green">scope: analyze | admin</span>
+      </div>
+      <p>
+        Accepts a <code>multipart/form-data</code> upload with field <code>file</code> (JPEG, PNG,
+        or WebP, up to 25&nbsp;MB) plus optional query/form thresholds (<code>threshold</code>,
+        <code>margin</code>, <code>conf</code>).
+      </p>
+
+      <div class="code-block">
+        <div class="code-header">
+          <span>Example Request (cURL)</span>
+          <button type="button" class="copy-btn" data-copy-target="code">Copy</button>
+        </div>
+        <pre><code>curl -X POST "https://your-vps.example.com/api/analyze" \
+  -H "Authorization: Bearer sk_live_your_analyze_key" \
+  -F "file=@shelf_photo.jpg"</code></pre>
+      </div>
+
+      <div class="code-block">
+        <div class="code-header">
+          <span>Enriched JSON Response Shape (v2)</span>
+          <button type="button" class="copy-btn" data-copy-target="code">Copy</button>
+        </div>
+        <pre><code>{
+  "request_id": "20261213_111930_7664d8",
+  "image": { "width": 3060, "height": 4080, "url": "/api/scans/20261213_111930_7664d8/image" },
+  "summary": { "total_detected": 128, "recognized": 110, "unknown": 18, "distinct_skus": 19 },
+  "needs_review": false,
+  "quality": {
+    "blur_score": 214.6,
+    "brightness": 138.2,
+    "unknown_ratio": 0.141,
+    "avg_confidence": 0.812,
+    "flags": []
+  },
+  "gallery": { "version": 42, "model_id": "runs/dinov3_sampler", "n_vectors": 451 },
+  "counts": [
+    {
+      "sku_id": "ifri_gazouz_orange_1.25l",
+      "external_id": "6130433001254",
+      "display_name": "Ifri Gazouz Orange 1.25L",
+      "packaging": "bottle",
+      "count": 12,
+      "avg_confidence": 0.847
+    }
+  ],
+  "unknown_counts": { "total": 18 },
+  "detections": [
+    {
+      "id": 0,
+      "box": [412, 688, 560, 1142],
+      "det_conf": 0.91,
+      "status": "recognized",
+      "sku_id": "ifri_gazouz_orange_1.25l",
+      "external_id": "6130433001254",
+      "packaging": "bottle",
+      "similarity": 0.862,
+      "margin": 0.114,
+      "crop_url": "/api/scans/20261213_111930_7664d8/crops/0",
+      "top_candidates": [
+        { "sku_id": "ifri_gazouz_orange_1.25l", "packaging": "bottle", "similarity": 0.862 },
+        { "sku_id": "ifri_gazouz_orange_2l", "packaging": "bottle", "similarity": 0.748 }
+      ]
+    }
+  ],
+  "timings_ms": {
+    "client_resize": 82.4,
+    "network": 1158.2,
+    "detect": 10.8,
+    "embed": 1058.0,
+    "faiss_match": 20.9,
+    "request_total": 2368.1
+  }
+}</code></pre>
+      </div>
+
+      <h2 id="endpoints">Complete REST Endpoint Reference</h2>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Method &amp; Path</th>
+              <th>Access</th>
+              <th>Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>GET /api/health</code></td>
+              <td><span class="badge badge-neutral">Public / Any</span></td>
+              <td>Returns runtime mode (<code>local|pod|serverless</code>), loaded gallery version, vector count, storage backend, and GPU reachability.</td>
+            </tr>
+            <tr>
+              <td><code>POST /api/analyze</code></td>
+              <td><span class="badge badge-green">analyze | admin</span></td>
+              <td>Core inference endpoint: detects, embeds, matches, persists original photo + scan audit row, returns full counts &amp; detections JSON.</td>
+            </tr>
+            <tr>
+              <td><code>GET /api/scans</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>Paginated scan history with filters (<code>needs_review</code>, client label, date window).</td>
+            </tr>
+            <tr>
+              <td><code>GET /api/scans/{id}</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>Full saved scan record, counts, quality flags, and all detection coordinates.</td>
+            </tr>
+            <tr>
+              <td><code>GET /api/scans/{id}/image</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>Streams the original stored shelf photo from <code>local</code>, <code>s3</code>, or <code>cold-storage</code>.</td>
+            </tr>
+            <tr>
+              <td><code>GET /api/scans/{id}/crops/{det_id}</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>On-demand cropped JPEG sliced live via 6-image LRU <code>OnDemandCropper</code>.</td>
+            </tr>
+            <tr>
+              <td><code>POST /api/save-crop</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>Enrolls a reassigned detection crop into <code>data/single_products/</code> + SQLite and live-embeds it via RunPod (or queues <code>pending_embed</code>).</td>
+            </tr>
+            <tr>
+              <td><code>GET /api/catalog</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>Lists all SKUs with image counts, <code>external_id</code>, <code>display_name</code>, and pending status.</td>
+            </tr>
+            <tr>
+              <td><code>PATCH /api/catalog/sku/{pkg}/{sku}</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>Updates <code>external_id</code>, <code>display_name</code>, brand, or size metadata inline without moving files or re-embedding.</td>
+            </tr>
+            <tr>
+              <td><code>POST /api/catalog/sku/{pkg}/{sku}/images</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>Uploads new reference photos, embeds them on RunPod, inserts BLOBs into <code>gallery_images</code>, bumps <code>gallery_meta.version</code>.</td>
+            </tr>
+            <tr>
+              <td><code>POST /api/catalog/reconcile</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>Backfills all <code>status='pending_embed'</code> gallery images queued during GPU downtime.</td>
+            </tr>
+            <tr>
+              <td><code>GET /api/admin/stats</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>SQLite-backed operational analytics (scan volume, recognition rates, top SKUs, review queue, latency percentiles).</td>
+            </tr>
+            <tr>
+              <td><code>POST /api/reports</code> / <code>GET /api/reports</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>Submits and retrieves structured mistake reports for QA and active learning.</td>
+            </tr>
+            <tr>
+              <td><code>GET/POST/DELETE /api/auth/keys</code></td>
+              <td><span class="badge badge-blue">admin</span></td>
+              <td>Creates, lists, and revokes scoped API keys from the admin UI or automation.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <nav class="pager" aria-label="Page navigation">
+        <a href="data-storage.html">
+          <span class="pager-dir">← Previous</span>
+          <span class="pager-title">Database &amp; Storage</span>
+        </a>
+        <a class="next" href="codebase.html">
+          <span class="pager-dir">Next →</span>
+          <span class="pager-title">Codebase Map</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" id="docs-toc" aria-label="On this page"></aside>
+  </div>
+</body>
+</html>

@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Roadmap &amp; Contributing · AI Shelf Recognition Docs</title>
+  <meta name="description" content="Local development setup, running the 41 automated tests, engineering invariants, and prioritized future improvements for AI Shelf Recognition." />
+  <link rel="stylesheet" href="assets/docs.css" />
+  <script src="assets/docs.js" defer></script>
+</head>
+<body>
+  <div id="docs-header"></div>
+
+  <div class="shell">
+    <nav class="sidebar" id="docs-sidebar" aria-label="Documentation navigation"></nav>
+
+    <main class="content">
+      <div class="breadcrumb">
+        <a href="index.html">Docs</a>
+        <span>/</span>
+        <span>Roadmap &amp; Contributing</span>
+      </div>
+      <span class="page-eyebrow">07 · Evolution &amp; Engineering Standards</span>
+      <h1>Roadmap &amp; Contributing</h1>
+      <p class="lede">
+        How to spin up the project locally, verify changes with the automated test suite, respect
+        the system's production invariants, and pick high-impact improvements to work on next.
+      </p>
+
+      <h2 id="local-dev">Local Development Setup</h2>
+      <p>
+        You can run the full stack locally with either a local GPU/CPU (<code>GPU_BACKEND=local</code>)
+        or pointed at a remote RunPod worker (<code>GPU_BACKEND=pod</code>):
+      </p>
+      <div class="code-block">
+        <div class="code-header">
+          <span>Quick Local Setup (PowerShell / Bash)</span>
+          <button type="button" class="copy-btn" data-copy-target="code">Copy</button>
+        </div>
+        <pre><code># 1. Create virtualenv (Python 3.12)
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1            # Linux/macOS: source .venv/bin/activate
+
+# 2. Install lightweight VPS deps (or requirements-gpu.txt if running models locally)
+pip install -r requirements-vps.txt
+
+# 3. Copy template environment file and adjust GPU_BACKEND / STORAGE_BACKEND
+copy .env.example .env                  # Linux/macOS: cp .env.example .env
+
+# 4. Run development server (auto-bootstraps data/app.db on first run)
+python -m uvicorn app:app --host 127.0.0.1 --port 8000</code></pre>
+      </div>
+
+      <h2 id="testing">Running the Test Suite (41 Tests)</h2>
+      <p>
+        Always run tests with explicit directory discovery (<code>-s tests</code>) because
+        Ultralytics ships an unrelated <code>tests</code> package in <code>site-packages</code> that
+        otherwise shadows the local folder.
+      </p>
+      <div class="code-block">
+        <div class="code-header">
+          <span>Run Core Production Verification Suite</span>
+          <button type="button" class="copy-btn" data-copy-target="code">Copy</button>
+        </div>
+        <pre><code># Run all phase 0-2, auth, remote GPU, catalog, reports, and eval tests
+python -m unittest discover -s tests -p "test_phase*.py" -v
+python -m unittest discover -s tests -p "test_auth.py" -v
+python -m unittest discover -s tests -p "test_remote_gpu.py" -v
+python -m unittest discover -s tests -p "test_catalog.py" -v
+python -m unittest discover -s tests -p "test_reports.py" -v
+python -m unittest discover -s tests -p "test_eval_runs.py" -v</code></pre>
+      </div>
+
+      <h2 id="conventions">5 Invariants Every Contributor Must Preserve</h2>
+      <ol>
+        <li><strong>VPS import isolation:</strong> Never import <code>torch</code>, <code>ultralytics</code>, <code>transformers</code>, <code>boto3</code>, or <code>paramiko</code> at module top-level inside any VPS file. Run <code>VpsImportIsolationTests</code> to confirm.</li>
+        <li><strong>Atomic DB &amp; gallery versioning:</strong> Any catalog mutation (SKU metadata edit, image add/delete, reconcile) must increment <code>gallery_meta.version</code> inside the same SQLite transaction so multi-worker <code>GallerySnapshot</code> stays consistent.</li>
+        <li><strong>EXIF orientation everywhere:</strong> Any code path decoding user shelf photos or reference catalog crops must normalize EXIF rotation before cropping, resizing, or storing.</li>
+        <li><strong>Single original file per scan:</strong> Never go back to writing 100+ pre-cut crop JPEGs or server-rendered annotated images on upload; rely on <code>storage.py</code> + <code>OnDemandCropper</code>.</li>
+        <li><strong>Kill-switches for ML optimizations:</strong> Any GPU speed optimization (precision, attention, resizing, wire compression) should remain toggleable via environment variables so production can roll back without redeploying code.</li>
+      </ol>
+
+      <h2 id="improvements">Where to Improve Next (Contribution Roadmap)</h2>
+      <p>
+        Phases 0, 1, 2, and Latency Optimizations L1–L4 are complete and live in production. The
+        cards below capture the highest-leverage improvements remaining for Phase 3 and beyond:
+      </p>
+
+      <div class="grid-2">
+        <div class="card">
+          <div style="margin-bottom:8px"><span class="badge badge-red">Priority 1 · Licensing</span></div>
+          <h3>Replace AGPL-3.0 YOLO with Apache-2.0 RT-DETR</h3>
+          <p>
+            Ultralytics YOLO is AGPL-3.0 unless a commercial license is purchased. Because Stage 1 is
+            cleanly isolated as a 1-class box detector in <code>gpu_worker.py</code> and
+            <code>train_yolo.py</code>, swapping it for Apache-2.0 <strong>RT-DETR</strong> (or
+            RF-DETR / D-FINE) eliminates commercial licensing risk with zero changes to Stage 2 or
+            the VPS API.
+          </p>
+        </div>
+
+        <div class="card">
+          <div style="margin-bottom:8px"><span class="badge badge-amber">Priority 2 · Recall</span></div>
+          <h3>Far-Aisle Small-Bottle Recall (SAHI / 1280px)</h3>
+          <p>
+            Wide full-aisle photos taken from 3+ meters away squeeze bottles into tiny pixels where
+            <code>imgsz=1024</code> recall drops (~0.72). Test <code>YOLO_IMGSZ=1280</code> or
+            2×2 overlapping <strong>SAHI</strong> tiled inference (with cross-tile WBF/IoA merge)
+            triggered automatically only when detected median box area is small.
+          </p>
+        </div>
+
+        <div class="card">
+          <div style="margin-bottom:8px"><span class="badge badge-blue">Priority 3 · Precision</span></div>
+          <h3>Targeted OCR for Close-Up 1.25L vs 2L Ties</h3>
+          <p>
+            The shelf-row height tie-breaker resolves mixed-size shelves well, but a close-up photo
+            containing <em>only</em> 1.25L bottles has no 2L neighbor to compare heights against.
+            Build on <code>test_ocr.py</code> to run a tiny OCR reader strictly on unresolved
+            size-sibling ties (reading printed <code>1.25L</code> / <code>2L</code> / <code>33cl</code> text).
+          </p>
+        </div>
+
+        <div class="card">
+          <div style="margin-bottom:8px"><span class="badge badge-green">Priority 4 · Latency</span></div>
+          <h3>Same-Region EU GPU Pod (~1.5s Total)</h3>
+          <p>
+            On live OVH France (<code>ns550516</code>), GPU compute is already <code>1.09s</code>,
+            while transatlantic tunnel RTT still takes <code>~1.16s</code> (272&nbsp;ms ping).
+            Moving the RunPod GPU Pod to an EU datacenter (France/Germany/Netherlands) drops RTT to
+            <code>~25–40 ms</code>, pushing full 128-bottle scans near <strong>1.5 seconds</strong>.
+          </p>
+        </div>
+
+        <div class="card">
+          <div style="margin-bottom:8px"><span class="badge badge-neutral">Priority 5 · Data Flywheel</span></div>
+          <h3>Active Learning Loop from Mistake Reports</h3>
+          <p>
+            <code>reports.py</code> already collects user-flagged misidentifications under
+            <code>data/reports/</code>. Add an admin triage queue that converts verified mistakes
+            into hard-negative pairs for <code>train_embedder.py</code> and automatically expands
+            the regression benchmark in <code>eval_similarity.py</code>.
+          </p>
+        </div>
+
+        <div class="card">
+          <div style="margin-bottom:8px"><span class="badge badge-neutral">Priority 6 · Scale</span></div>
+          <h3>PostgreSQL Adapter in <code>db.py</code></h3>
+          <p>
+            SQLite WAL handles single-VPS multi-worker traffic cleanly up to tens of thousands of
+            scans/day. If you ever scale horizontally across multiple VPS nodes behind a load
+            balancer, keep the exact 8-table schema and repository API inside <code>db.py</code> and
+            swap the SQLite driver for PostgreSQL (optionally with <code>pgvector</code>).
+          </p>
+        </div>
+      </div>
+
+      <nav class="pager" aria-label="Page navigation">
+        <a href="deployment.html">
+          <span class="pager-dir">← Previous</span>
+          <span class="pager-title">Deploy &amp; Performance</span>
+        </a>
+        <a class="next" href="index.html">
+          <span class="pager-dir">Back to start →</span>
+          <span class="pager-title">Overview</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" id="docs-toc" aria-label="On this page"></aside>
+  </div>
+</body>
+</html>

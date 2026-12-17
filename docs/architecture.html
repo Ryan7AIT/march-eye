@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>System Architecture · AI Shelf Recognition Docs</title>
+  <meta name="description" content="Split CPU VPS and RunPod GPU architecture, step-by-step request lifecycle, lock-free multi-worker concurrency, and GPU backend modes." />
+  <link rel="stylesheet" href="assets/docs.css" />
+  <script src="assets/docs.js" defer></script>
+</head>
+<body>
+  <div id="docs-header"></div>
+
+  <div class="shell">
+    <nav class="sidebar" id="docs-sidebar" aria-label="Documentation navigation"></nav>
+
+    <main class="content">
+      <div class="breadcrumb">
+        <a href="index.html">Docs</a>
+        <span>/</span>
+        <span>System Architecture</span>
+      </div>
+      <span class="page-eyebrow">01 · Topology &amp; Runtime</span>
+      <h1>System Architecture</h1>
+      <p class="lede">
+        The system intentionally splits stateful business logic onto an inexpensive CPU VPS while
+        keeping GPU compute stateless and replaceable on RunPod. Neither tier holds anything it
+        should not own.
+      </p>
+
+      <figure class="figure">
+        <div class="figure-bar">
+          <span>FIG 02 · Split Cloud Topology (CPU VPS ↔ Encrypted Tunnel ↔ RunPod GPU)</span>
+          <button type="button" class="zoom-btn">Expand</button>
+        </div>
+        <div class="figure-body media-pad">
+          <img src="assets/images/split-cloud-topology.jpg" alt="Isometric diagram of CPU VPS with database and archive connected via encrypted tunnel to a RunPod GPU inference rack" loading="eager" />
+        </div>
+        <figcaption class="figure-caption">
+          Left: OVH CPU VPS running FastAPI, SQLite WAL, in-memory prototype scoring, and pluggable photo storage.
+          Right: Stateless RunPod GPU Pod (or Serverless worker) executing YOLO + DINOv3 batches only.
+        </figcaption>
+      </figure>
+
+      <h2 id="split-topology">Why Split CPU VPS &amp; Stateless GPU?</h2>
+      <p>
+        Running the web server, database, and catalog inside a GPU instance couples business uptime
+        to expensive GPU billing and makes switching GPUs risky. Instead, the architecture enforces
+        a clean boundary:
+      </p>
+
+      <figure class="figure">
+        <div class="figure-bar">
+          <span>SCHEMA 01 · End-to-End Runtime Boundary &amp; Data Flow</span>
+          <button type="button" class="zoom-btn">Expand</button>
+        </div>
+        <div class="figure-body">
+          <svg viewBox="0 0 920 410" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="System architecture boundary between Client, CPU VPS, Storage Backend, and Stateless RunPod GPU Worker">
+            <defs>
+              <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
+              </marker>
+              <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)" />
+              </marker>
+              <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--amber)" />
+              </marker>
+            </defs>
+
+            <!-- Client Box -->
+            <rect x="16" y="42" width="144" height="122" rx="10" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1.5" />
+            <text x="88" y="68" text-anchor="middle" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--muted)">CLIENTS</text>
+            <text x="88" y="92" text-anchor="middle" font-family="var(--font-sans)" font-size="13" font-weight="700" fill="var(--ink)">Mobile / ERP</text>
+            <text x="88" y="110" text-anchor="middle" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">Bearer API Key</text>
+            <line x1="34" y1="122" x2="142" y2="122" stroke="var(--line)" />
+            <text x="88" y="140" text-anchor="middle" font-family="var(--font-sans)" font-size="12" font-weight="600" fill="var(--ink)">Admin Web UI</text>
+            <text x="88" y="154" text-anchor="middle" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">HttpOnly Cookie</text>
+
+            <!-- VPS Container -->
+            <rect x="208" y="18" width="388" height="374" rx="12" fill="var(--bg-subtle)" stroke="var(--accent-border)" stroke-width="1.8" />
+            <text x="226" y="42" font-family="var(--font-mono)" font-size="11" font-weight="700" fill="var(--accent)">CPU VPS · FastAPI + Uvicorn (--workers 2..4 · Zero PyTorch)</text>
+
+            <!-- FastAPI / Auth -->
+            <rect x="226" y="56" width="352" height="58" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <text x="242" y="78" font-family="var(--font-sans)" font-size="13" font-weight="700" fill="var(--ink)">app.py + auth.py + upload_utils.py</text>
+            <text x="242" y="98" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">Rate limit · Scope check · 25MB stream cap · EXIF fix</text>
+
+            <!-- Pipeline / Snapshot -->
+            <rect x="226" y="132" width="352" height="92" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.4" />
+            <text x="242" y="154" font-family="var(--font-sans)" font-size="13" font-weight="700" fill="var(--ink)">pipeline.py + recognize.py</text>
+            <text x="242" y="173" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-2)">1. OpenCV downscale (&gt;2048px) for GPU upload (~400 KB)</text>
+            <text x="242" y="191" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-2)">2. IoA nested-box dedup · Direct vectorized prototypes</text>
+            <text x="242" y="209" font-family="var(--font-mono)" font-size="10.5" fill="var(--accent)">3. Shelf-row size tie-breaker · Lock-free GallerySnapshot</text>
+
+            <!-- SQLite WAL -->
+            <rect x="226" y="246" width="168" height="126" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <text x="240" y="268" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--blue)">SQLITE WAL</text>
+            <text x="240" y="287" font-family="var(--font-sans)" font-size="13" font-weight="700" fill="var(--ink)">data/app.db</text>
+            <text x="240" y="307" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">skus · external_id</text>
+            <text x="240" y="323" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">gallery_images (BLOB)</text>
+            <text x="240" y="339" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">scans · detections</text>
+            <text x="240" y="355" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">users · api_keys</text>
+
+            <!-- Storage Abstraction -->
+            <rect x="410" y="246" width="168" height="126" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <text x="424" y="268" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--amber)">STORAGE BACKEND</text>
+            <text x="424" y="287" font-family="var(--font-sans)" font-size="13" font-weight="700" fill="var(--ink)">storage.py</text>
+            <text x="424" y="307" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">local (data/scans/)</text>
+            <text x="424" y="323" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">s3 (R2 / AWS / MinIO)</text>
+            <text x="424" y="339" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">cold-storage (HTTPS)</text>
+            <text x="424" y="355" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">On-demand 6-img LRU</text>
+
+            <!-- RunPod GPU Box -->
+            <rect x="652" y="42" width="252" height="290" rx="12" fill="var(--bg-subtle)" stroke="var(--amber-border)" stroke-width="1.8" />
+            <text x="668" y="66" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="var(--amber)">STATELESS GPU WORKER</text>
+            <text x="668" y="86" font-family="var(--font-sans)" font-size="13.5" font-weight="700" fill="var(--ink)">RunPod RTX 2000 Ada</text>
+            <text x="668" y="103" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">gpu_worker.py (Pod) | rp_handler.py</text>
+
+            <rect x="668" y="118" width="220" height="60" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <text x="680" y="139" font-family="var(--font-sans)" font-size="12" font-weight="700" fill="var(--ink)">Stage 1 · 1-Class YOLO</text>
+            <text x="680" y="156" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">imgsz=1024 · FP16 · ~11 ms</text>
+            <text x="680" y="170" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">Multi-shape warmup (1:1/3:4/4:3)</text>
+
+            <rect x="668" y="190" width="220" height="72" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <text x="680" y="211" font-family="var(--font-sans)" font-size="12" font-weight="700" fill="var(--ink)">Stage 2 · DINOv3 Sampler</text>
+            <text x="680" y="228" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">224×640 · BF16 + SDPA · bs=64</text>
+            <text x="680" y="242" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">C++ OpenCV + GPU norm · ~1.05s</text>
+            <text x="680" y="255" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">Returns float16 b64 + model_id</text>
+
+            <rect x="668" y="274" width="220" height="44" rx="8" fill="var(--surface)" stroke="var(--line)" />
+            <text x="680" y="293" font-family="var(--font-mono)" font-size="10" font-weight="600" fill="var(--ink-2)">No DB · No catalog · No state</text>
+            <text x="680" y="308" font-family="var(--font-mono)" font-size="9.5" fill="var(--muted)">Swap or restart anytime safely</text>
+
+            <!-- Arrows -->
+            <line x1="160" y1="84" x2="224" y2="84" stroke="var(--accent)" stroke-width="2" marker-end="url(#arr-teal)" />
+            <text x="192" y="75" text-anchor="middle" font-family="var(--font-mono)" font-size="9.5" fill="var(--muted)">HTTPS</text>
+
+            <line x1="402" y1="114" x2="402" y2="130" stroke="var(--muted)" stroke-width="1.6" marker-end="url(#arr-muted)" />
+            <line x1="310" y1="224" x2="310" y2="244" stroke="var(--muted)" stroke-width="1.6" marker-end="url(#arr-muted)" />
+            <line x1="494" y1="224" x2="494" y2="244" stroke="var(--muted)" stroke-width="1.6" marker-end="url(#arr-muted)" />
+
+            <!-- VPS <-> GPU Tunnel Arrows -->
+            <line x1="578" y1="158" x2="666" y2="158" stroke="var(--amber)" stroke-width="2" marker-end="url(#arr-amber)" />
+            <text x="622" y="148" text-anchor="middle" font-family="var(--font-mono)" font-size="9.5" fill="var(--amber)">400 KB JPG</text>
+
+            <line x1="666" y1="204" x2="578" y2="204" stroke="var(--accent)" stroke-width="2" marker-end="url(#arr-teal)" />
+            <text x="622" y="220" text-anchor="middle" font-family="var(--font-mono)" font-size="9.5" fill="var(--accent)">fp16 vecs</text>
+            <text x="622" y="233" text-anchor="middle" font-family="var(--font-mono)" font-size="9" fill="var(--muted)">SSH tunnel</text>
+          </svg>
+        </div>
+        <figcaption class="figure-caption">
+          Click any diagram across these docs to open the full-resolution lightbox. The VPS holds all
+          durable state (SQLite + storage adapter + prototype vectors) and never imports PyTorch.
+        </figcaption>
+      </figure>
+
+      <h2 id="request-lifecycle">Step-by-Step Request Lifecycle</h2>
+      <p>
+        Here is the exact sequence executed on every <code>POST /api/analyze</code> call in production
+        (numbers reflect a dense 128-bottle 4.4&nbsp;MB phone image on OVH VPS + RTX 2000 Ada):
+      </p>
+      <ol>
+        <li>
+          <strong>Auth &amp; Bounded Streaming Upload (<code>~5 ms</code>):</strong>
+          <code>auth.py</code> validates either an admin session cookie or a scoped Bearer/<code>X-API-Key</code>
+          token and enforces trusted-proxy rate limits. <code>upload_utils.py</code> streams bytes in
+          64&nbsp;KB chunks up to 25&nbsp;MB (returning <code>413</code> early) and guards against
+          &gt;40&nbsp;MP decompression bombs.
+        </li>
+        <li>
+          <strong>EXIF Normalization &amp; OpenCV Pre-Resize (<code>~60–110 ms</code>):</strong>
+          <code>remote_gpu.py</code> decodes with <code>cv2.imdecode</code> (applying EXIF rotation)
+          and downscales the <em>transport copy only</em> to <code>GPU_SEND_MAX_SIDE=2048</code>
+          (<code>~4.4 MB → ~400 KB</code>, JPEG quality 88). The untouched full-resolution original
+          stays intact for storage and high-res admin crops.
+        </li>
+        <li>
+          <strong>Stateless GPU RPC (<code>~1.09s compute + ~1.16s tunnel RTT</code>):</strong>
+          <code>RemoteGPUClient.detect_and_embed()</code> sends the 400&nbsp;KB JPEG to RunPod
+          over a persistent SSH tunnel (<code>127.0.0.1:8011</code>) with <code>X-Embedding-Dtype: float16</code>.
+          RunPod executes 1-class YOLO (<code>~11 ms</code>), crops in-memory BGR arrays (<code>~8 ms</code>),
+          and runs batched DINOv3 BF16+SDPA (<code>~1.06 s</code> for 128 items).
+        </li>
+        <li>
+          <strong>Drift Guard &amp; Coordinate Rescaling (<code>&lt;1 ms</code>):</strong>
+          <code>pipeline.py</code> verifies that the GPU worker's <code>model_id</code> matches
+          <code>gallery_meta.model_id</code> in SQLite (failing loud with <code>503</code> if
+          misaligned) and rescales boxes back to original pixel dimensions.
+        </li>
+        <li>
+          <strong>Dedup, Prototype Scoring &amp; Size Tie-Breaking (<code>~21 ms</code>):</strong>
+          <code>recognize.py</code> drops nested label/cap boxes (<code>IoA ≥ 0.85</code>), computes
+          exact cosine similarity against 1–3 k-means prototypes per SKU via one BLAS matrix multiply,
+          applies threshold/margin rules, and runs the shelf-row + box-height tie-breaker on 1.25L vs 2L
+          size siblings.
+        </li>
+        <li>
+          <strong>Persist Single Original &amp; Audit Row (<code>~5 ms</code>):</strong>
+          <code>storage.py</code> writes <strong>only 1 original photo</strong> (zero pre-cut crops
+          and zero server-rendered annotated JPEGs), and <code>db.py</code> inserts the
+          <code>scans</code> + <code>scan_detections</code> rows inside one SQLite WAL transaction.
+        </li>
+      </ol>
+
+      <details class="deep-dive">
+        <summary>Code-level trace: exact functions invoked per request</summary>
+        <div class="deep-dive-body">
+          <ul>
+            <li><code>app.py:analyze()</code> → validates upload via <code>upload_utils.read_upload_limited()</code> and offloads synchronous pipeline work to <code>anyio.to_thread.run_sync()</code>.</li>
+            <li><code>pipeline.py:ShelfPipeline.analyze()</code> → acquires lock-free snapshot via <code>self._get_snapshot()</code>, calls <code>self.remote_gpu.detect_and_embed()</code> (or local YOLO+DINOv3), runs <code>deduplicate_nested_boxes()</code>, <code>match_batch()</code>, <code>refine_size_siblings()</code>, and saves via <code>storage.put_bytes()</code> + <code>db.insert_scan()</code>.</li>
+            <li><code>remote_gpu.py:_prepare_gpu_payload()</code> → applies EXIF orientation and OpenCV <code>INTER_AREA</code> resize when <code>max(w, h) &gt; GPU_SEND_MAX_SIDE</code>.</li>
+            <li><code>gpu_worker.py:detect_and_embed()</code> → runs YOLO + vectorized C++/GPU preprocessing (<code>_preprocess_crops_fast()</code>) + <code>torch.autocast</code> DINOv3 + float16 base64 encoding.</li>
+          </ul>
+        </div>
+      </details>
+
+      <h2 id="concurrency">Lock-Free Multi-Worker Concurrency</h2>
+      <p>
+        Earlier versions held a global Python <code>threading.RLock</code> around the entire FAISS
+        index and even across slow remote GPU HTTP calls, serializing concurrent uploads and
+        forbidding multiple Uvicorn workers.
+      </p>
+      <p>
+        In v2, <code>pipeline.py</code> builds an immutable <code>GallerySnapshot</code> object
+        containing the loaded vectors, normalized prototype matrix, SKU metadata map, and
+        <code>gallery_meta.version</code> integer:
+      </p>
+      <ul>
+        <li><strong>Zero lock during I/O:</strong> Every request grabs a reference to the current immutable snapshot in microseconds, then executes GPU HTTP calls, scoring, and storage uploads completely lock-free.</li>
+        <li><strong>Multi-worker safety (<code>--workers 2..4</code>):</strong> When Worker A enrolls a new SKU image or edits an <code>external_id</code>, <code>db.py</code> atomically increments <code>gallery_meta.version</code> inside SQLite WAL. Before scoring, Worker B checks that integer via a sub-millisecond read and atomically swaps its local <code>GallerySnapshot</code> reference if the version changed.</li>
+      </ul>
+
+      <h2 id="gpu-modes">GPU Backends: Local, Pod &amp; Serverless</h2>
+      <p>
+        The VPS selects its inference runtime through a single environment variable:
+        <code>GPU_BACKEND=local|pod|serverless</code> (auto-defaulting cleanly when legacy
+        <code>GPU_WORKER_URL</code> is present).
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Mode</th>
+              <th>Config Variables</th>
+              <th>Best For</th>
+              <th>Trade-off</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>local</code></td>
+              <td><code>YOLO_WEIGHTS</code>, <code>EMBEDDER_MODEL</code>, <code>EMBED_BATCH_SIZE</code></td>
+              <td>Local laptop dev &amp; offline debugging (auto-caps batch size to 4 on ≤3&nbsp;GB GPUs with OOM backoff)</td>
+              <td>Requires PyTorch + Ultralytics + Transformers locally</td>
+            </tr>
+            <tr>
+              <td><code>pod</code> <span class="badge badge-green">Live Prod</span></td>
+              <td><code>GPU_WORKER_URL</code>, <code>GPU_API_KEY</code>, <code>GPU_MAX_RETRIES=2</code></td>
+              <td>Consistent sub-3s latency with zero cold starts (RTX 2000 Ada via SSH tunnel)</td>
+              <td>Billed hourly while pod is running</td>
+            </tr>
+            <tr>
+              <td><code>serverless</code></td>
+              <td><code>RUNPOD_ENDPOINT_ID</code>, <code>RUNPOD_API_KEY</code>, <code>RUNPOD_PASS_IMAGE_URL</code></td>
+              <td>Bursty traffic, auto-scaling multiple GPUs, or <code>$0</code> idle spend (<code>min_workers=0</code>)</td>
+              <td><code>min_workers=0</code> incurs ~15–25s cold start; set <code>min_workers=1</code> for instant response</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout warn">
+        <span class="callout-icon">GUARD</span>
+        <div>
+          <p>
+            <strong>Model Drift Protection:</strong> Every GPU response includes <code>model_id</code>
+            (e.g. <code>runs/dinov3_sampler</code>). If someone accidentally launches a RunPod instance
+            pointing to old weights like <code>runs/dinov3_ft</code> while the VPS gallery holds
+            <code>runs/dinov3_sampler</code> vectors, <code>pipeline.py</code> aborts immediately with
+            HTTP <code>503</code> instead of silently returning garbage matches.
+          </p>
+        </div>
+      </div>
+
+      <nav class="pager" aria-label="Page navigation">
+        <a href="index.html">
+          <span class="pager-dir">← Previous</span>
+          <span class="pager-title">Overview</span>
+        </a>
+        <a class="next" href="ml-pipeline.html">
+          <span class="pager-dir">Next →</span>
+          <span class="pager-title">ML &amp; Counting Pipeline</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" id="docs-toc" aria-label="On this page"></aside>
+  </div>
+</body>
+</html>

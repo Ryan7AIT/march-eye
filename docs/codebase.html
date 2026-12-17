@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Codebase Map · AI Shelf Recognition Docs</title>
+  <meta name="description" content="Interactive filterable map of every Python module, frontend script, and test suite in ai-marchup-v2 plus strict VPS import isolation rules." />
+  <link rel="stylesheet" href="assets/docs.css" />
+  <script src="assets/docs.js" defer></script>
+</head>
+<body>
+  <div id="docs-header"></div>
+
+  <div class="shell">
+    <nav class="sidebar" id="docs-sidebar" aria-label="Documentation navigation"></nav>
+
+    <main class="content">
+      <div class="breadcrumb">
+        <a href="index.html">Docs</a>
+        <span>/</span>
+        <span>Codebase Map</span>
+      </div>
+      <span class="page-eyebrow">05 · Source Code Structure</span>
+      <h1>Codebase Map</h1>
+      <p class="lede">
+        Every module in the repository has one clear responsibility and belongs to either the
+        lightweight CPU VPS runtime, the stateless GPU worker, offline training/evaluation, the
+        vanilla browser UI, or automated tests.
+      </p>
+
+      <h2 id="module-directory">Filterable Module Directory</h2>
+      <p>Filter by architectural layer to jump straight to the files you need to read or modify:</p>
+
+      <div class="filter-bar" data-filter-bar role="toolbar" aria-label="Filter modules by layer">
+        <button type="button" class="filter-chip active" data-filter="all">All</button>
+        <button type="button" class="filter-chip" data-filter="vps">VPS API &amp; Auth</button>
+        <button type="button" class="filter-chip" data-filter="ml">Core Pipeline &amp; ML</button>
+        <button type="button" class="filter-chip" data-filter="data">Database &amp; Storage</button>
+        <button type="button" class="filter-chip" data-filter="gpu">RunPod GPU Worker</button>
+        <button type="button" class="filter-chip" data-filter="train">Training &amp; Eval</button>
+        <button type="button" class="filter-chip" data-filter="web">Frontend UI</button>
+        <button type="button" class="filter-chip" data-filter="tests">Test Suites</button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>File</th>
+              <th>Layer</th>
+              <th>Responsibility &amp; Key Symbols</th>
+            </tr>
+          </thead>
+          <tbody>
+            <!-- VPS API & Auth -->
+            <tr data-layer="vps">
+              <td><code>app.py</code></td>
+              <td><span class="badge badge-green">VPS</span></td>
+              <td>FastAPI entrypoint, lifespan startup (auto-migration + pipeline init), CORS, all <code>/api/*</code> routes, and static serving of <code>web/</code>.</td>
+            </tr>
+            <tr data-layer="vps">
+              <td><code>auth.py</code></td>
+              <td><span class="badge badge-green">VPS</span></td>
+              <td>Dual auth middleware (PBKDF2-SHA256 sessions + SHA-256 scoped API keys), <code>TRUSTED_PROXIES</code> rate limiting, CLI for user/key admin.</td>
+            </tr>
+            <tr data-layer="vps">
+              <td><code>upload_utils.py</code></td>
+              <td><span class="badge badge-green">VPS</span></td>
+              <td>Bounded 64&nbsp;KB chunk streaming upload reader (25&nbsp;MB cap → <code>413</code>), 40&nbsp;MP pixel bomb guard, and EXIF transpose helper.</td>
+            </tr>
+            <tr data-layer="vps">
+              <td><code>env_loader.py</code></td>
+              <td><span class="badge badge-green">VPS</span></td>
+              <td>Zero-dependency <code>.env</code> auto-loader imported before config reads; never overrides real OS/systemd environment variables.</td>
+            </tr>
+            <tr data-layer="vps">
+              <td><code>perf_log.py</code></td>
+              <td><span class="badge badge-green">VPS</span></td>
+              <td>Thread-safe rotating JSONL logger writing per-stage timings to <code>logs/perf.jsonl</code> (configurable via <code>PERF_LOG_PATH</code>).</td>
+            </tr>
+            <tr data-layer="vps">
+              <td><code>reports.py</code></td>
+              <td><span class="badge badge-green">VPS</span></td>
+              <td>Structured user mistake reporting API backing <code>data/reports/</code> for QA auditing and future active-learning curation.</td>
+            </tr>
+            <tr data-layer="vps">
+              <td><code>dashboard.py</code></td>
+              <td><span class="badge badge-green">VPS</span></td>
+              <td>Admin analytics aggregation combining SQLite scan tables with benchmark metrics for <code>web/dashboard.html</code>.</td>
+            </tr>
+
+            <!-- Core Pipeline & ML -->
+            <tr data-layer="ml">
+              <td><code>pipeline.py</code></td>
+              <td><span class="badge badge-blue">Core ML</span></td>
+              <td><code>ShelfPipeline</code> &amp; immutable <code>GallerySnapshot</code>: routes inference to <code>local|pod|serverless</code>, runs drift guard, IoA dedup, prototype scoring, quality checks, and persists scans.</td>
+            </tr>
+            <tr data-layer="ml">
+              <td><code>recognize.py</code></td>
+              <td><span class="badge badge-blue">Core ML</span></td>
+              <td>Per-SKU k-means prototype builder (1–3/SKU), exact vectorized BLAS <code>match_batch()</code>, threshold/margin gating, and shelf-row <code>refine_size_siblings()</code>.</td>
+            </tr>
+            <tr data-layer="ml">
+              <td><code>sku_attributes.py</code></td>
+              <td><span class="badge badge-blue">Core ML</span></td>
+              <td>Regex &amp; canonical parser extracting brand family and volume (<code>1.25L</code>, <code>2L</code>, <code>33cl</code>) from SKU identifiers for size-sibling matching.</td>
+            </tr>
+            <tr data-layer="ml">
+              <td><code>remote_gpu.py</code></td>
+              <td><span class="badge badge-blue">Core ML</span></td>
+              <td><code>RemoteGPUClient</code> &amp; <code>RunPodServerlessClient</code>: OpenCV EXIF-aware transport pre-resize (<code>GPU_SEND_MAX_SIDE=2048</code>), retry backoff, float16 vector decode.</td>
+            </tr>
+            <tr data-layer="ml">
+              <td><code>embed_gallery.py</code></td>
+              <td><span class="badge badge-blue">Core ML</span></td>
+              <td><code>ImageEmbedder</code> (lazy-loads torch/transformers only in local/offline mode), <code>224×640</code> letterbox, low-VRAM OOM backoff, CLI gallery builder.</td>
+            </tr>
+
+            <!-- Database & Storage -->
+            <tr data-layer="data">
+              <td><code>db.py</code></td>
+              <td><span class="badge badge-amber">Data</span></td>
+              <td>Single source of truth for SQLite WAL <code>data/app.db</code>: schema init, 8-table CRUD, atomic <code>gallery_meta.version</code> bumps, admin stats queries.</td>
+            </tr>
+            <tr data-layer="data">
+              <td><code>storage.py</code></td>
+              <td><span class="badge badge-amber">Data</span></td>
+              <td><code>StorageBackend</code> factory for <code>local</code>, <code>s3</code> (lazy <code>boto3</code>), and <code>cold-storage</code> (<code>http</code>/<code>mount</code>/<code>s3</code>/<code>sftp</code>) + <code>OnDemandCropper</code> (6-image LRU).</td>
+            </tr>
+            <tr data-layer="data">
+              <td><code>catalog.py</code></td>
+              <td><span class="badge badge-amber">Data</span></td>
+              <td>Catalog CRUD, inline <code>external_id</code>/<code>display_name</code> editing, multi-image reference upload, and <code>reconcile_pending()</code> backfilling.</td>
+            </tr>
+            <tr data-layer="data">
+              <td><code>enroll.py</code></td>
+              <td><span class="badge badge-amber">Data</span></td>
+              <td>Safe SKU slug sanitization, traversal-guarded enrollment into <code>data/single_products/{pkg}/{sku}/</code>, and unified DB/live-embed wiring.</td>
+            </tr>
+            <tr data-layer="data">
+              <td><code>migrate_to_db.py</code></td>
+              <td><span class="badge badge-amber">Data</span></td>
+              <td>Idempotent migration tool importing legacy <code>data/auth.db</code>, <code>data/single_products/</code>, and <code>gallery/faiss.index</code> into <code>data/app.db</code>.</td>
+            </tr>
+
+            <!-- RunPod GPU Worker -->
+            <tr data-layer="gpu">
+              <td><code>gpu_worker.py</code></td>
+              <td><span class="badge badge-red">GPU</span></td>
+              <td>Stateless FastAPI server for RunPod Pods: <code>POST /detect-and-embed</code>, <code>POST /embed</code>, <code>GET /health</code>, BF16+SDPA, C++ OpenCV + GPU norm, multi-shape warmup.</td>
+            </tr>
+            <tr data-layer="gpu">
+              <td><code>rp_handler.py</code></td>
+              <td><span class="badge badge-red">GPU</span></td>
+              <td>RunPod Serverless adapter wrapping <code>gpu_worker.py</code>'s warm model singleton to accept base64 payloads or presigned HTTPS URLs.</td>
+            </tr>
+            <tr data-layer="gpu">
+              <td><code>Dockerfile.gpu</code></td>
+              <td><span class="badge badge-red">GPU</span></td>
+              <td>CUDA 12.1 container image bundling <code>requirements-gpu.txt</code>, <code>gpu_worker.py</code>, and <code>rp_handler.py</code> with weights mounted via RunPod Network Volume.</td>
+            </tr>
+
+            <!-- Training & Eval -->
+            <tr data-layer="train">
+              <td><code>train_yolo.py</code> &amp; <code>fine_tune_yolo.py</code></td>
+              <td><span class="badge badge-neutral">Train</span></td>
+              <td>Trains Stage-1 1-class detector on SKU-110K and fine-tunes on store shelf annotations.</td>
+            </tr>
+            <tr data-layer="train">
+              <td><code>train_embedder.py</code></td>
+              <td><span class="badge badge-neutral">Train</span></td>
+              <td>Fine-tunes DINOv3 with balanced PK-sampler batches for high-margin retail SKU separation (<code>runs/dinov3_sampler</code>).</td>
+            </tr>
+            <tr data-layer="train">
+              <td><code>eval_similarity.py</code> &amp; <code>benchmark_stage2.py</code></td>
+              <td><span class="badge badge-neutral">Eval</span></td>
+              <td>Measures top-1 accuracy, unknown false-accept rate, and margin distributions across held-out shelf crops.</td>
+            </tr>
+            <tr data-layer="train">
+              <td><code>eval_runs.py</code>, <code>auto_label.py</code>, <code>plot_labels.py</code></td>
+              <td><span class="badge badge-neutral">Eval</span></td>
+              <td>Evaluation run tracker (powering <code>web/eval.html</code>), legacy OWLv2 pseudo-labeling, and YOLO box QA plotter.</td>
+            </tr>
+            <tr data-layer="train">
+              <td><code>test_ocr.py</code> &amp; <code>test_gallery_pairs.py</code></td>
+              <td><span class="badge badge-neutral">Eval</span></td>
+              <td>Experimental scripts probing OCR volume verification and hardest-negative gallery pair similarity.</td>
+            </tr>
+
+            <!-- Frontend UI -->
+            <tr data-layer="web">
+              <td><code>web/index.html</code> + <code>app.js</code> + <code>style.css</code></td>
+              <td><span class="badge badge-neutral">Web UI</span></td>
+              <td>Main analyzer workspace: photo upload, HTML5 canvas bounding-box overlay, facing counts table, per-crop reassignment, and mistake reporting.</td>
+            </tr>
+            <tr data-layer="web">
+              <td><code>web/catalog.html</code> + <code>catalog.js</code></td>
+              <td><span class="badge badge-neutral">Web UI</span></td>
+              <td>Catalog manager: search SKUs, upload reference photos, reconcile pending embeddings, and inline-edit <code>external_id</code> &amp; <code>display_name</code>.</td>
+            </tr>
+            <tr data-layer="web">
+              <td><code>web/dashboard.html</code> + <code>dashboard.js</code></td>
+              <td><span class="badge badge-neutral">Web UI</span></td>
+              <td>Operational analytics dashboard backed by <code>/api/admin/stats</code> and scan review history.</td>
+            </tr>
+            <tr data-layer="web">
+              <td><code>web/eval.html</code> + <code>login.html</code> + <code>auth.js</code></td>
+              <td><span class="badge badge-neutral">Web UI</span></td>
+              <td>Evaluation run viewer, login form, and shared session guard / API key helper.</td>
+            </tr>
+
+            <!-- Test Suites -->
+            <tr data-layer="tests">
+              <td><code>tests/test_phase0_phase1.py</code></td>
+              <td><span class="badge badge-green">Tests</span></td>
+              <td>Verifies security hardening, SQLite migration/CRUD, storage backends (<code>local</code> + <code>cold-storage</code> HTTP), on-demand cropper, and <code>VpsImportIsolationTests</code>.</td>
+            </tr>
+            <tr data-layer="tests">
+              <td><code>tests/test_phase2.py</code></td>
+              <td><span class="badge badge-green">Tests</span></td>
+              <td>Verifies IoA dedup, prototype scoring, size-sibling tie-breaking, drift guard, Serverless adapter, L1–L4 GPU/VPS optimizations, and multi-shape warmup.</td>
+            </tr>
+            <tr data-layer="tests">
+              <td><code>tests/test_auth.py</code> &amp; <code>test_remote_gpu.py</code></td>
+              <td><span class="badge badge-green">Tests</span></td>
+              <td>Covers cookie + Bearer scoped auth, 403 enforcement, trusted proxies, OpenCV pre-resize, retries, and float16 vector decoding.</td>
+            </tr>
+            <tr data-layer="tests">
+              <td><code>tests/test_catalog.py</code>, <code>test_reports.py</code>, <code>test_eval_runs.py</code></td>
+              <td><span class="badge badge-green">Tests</span></td>
+              <td>Integration tests for catalog uploads/edits, mistake reports, and evaluation run storage.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="isolation-rule">Strict VPS Import Isolation Rule</h2>
+      <div class="callout danger">
+        <span class="callout-icon">RULE</span>
+        <div>
+          <p>
+            <strong>Never add top-level heavy ML/cloud imports to VPS modules.</strong>
+            The production CPU VPS installs only <code>requirements-vps.txt</code> (FastAPI, Uvicorn,
+            Pillow, NumPy, OpenCV headless, httpx). Modules imported by <code>app.py</code>
+            (<code>pipeline.py</code>, <code>db.py</code>, <code>storage.py</code>, <code>auth.py</code>,
+            <code>catalog.py</code>, <code>remote_gpu.py</code>, <code>recognize.py</code>,
+            <code>embed_gallery.py</code>, <code>reports.py</code>, <code>dashboard.py</code>) must
+            keep <code>torch</code>, <code>torchvision</code>, <code>ultralytics</code>,
+            <code>transformers</code>, <code>open_clip</code>, <code>tqdm</code>, <code>boto3</code>,
+            and <code>paramiko</code> strictly inside lazy functions/methods. This invariant is enforced
+            automatically by <code>VpsImportIsolationTests</code>.
+          </p>
+        </div>
+      </div>
+
+      <h2 id="directory-tree">Runtime vs Training Directories</h2>
+      <div class="code-block">
+        <div class="code-header">
+          <span>Workspace Directory Roles</span>
+          <button type="button" class="copy-btn" data-copy-target="code">Copy</button>
+        </div>
+        <pre><code>ai-marchup-v2/
+├── .env                       # Local / VPS runtime config (gitignored; copy from .env.example)
+├── data/
+│   ├── app.db                 # Unified SQLite WAL database (source of truth)
+│   ├── scans/                 # Default local scan archive (1 original JPG per scan)
+│   ├── single_products/       # Reference catalog images: {bottle|can|carton}/{sku_id}/
+│   ├── reports/               # Mistake reports submitted via UI / API
+│   └── SKU-110K/              # Offline training dataset (gitignored, never on VPS)
+├── logs/
+│   └── perf.jsonl             # Rotating per-request latency telemetry
+├── runs/
+│   ├── sku110k_s/weights/     # Stage-1 YOLO weights (deployed to RunPod /workspace/models/)
+│   └── dinov3_sampler/        # Stage-2 DINOv3 weights (deployed to RunPod /workspace/models/)
+├── web/                       # Zero-build HTML/CSS/JS production UI
+├── docs/                      # This multi-page technical documentation portal
+└── tests/                     # 41 automated unit &amp; integration tests</code></pre>
+      </div>
+
+      <nav class="pager" aria-label="Page navigation">
+        <a href="api-security.html">
+          <span class="pager-dir">← Previous</span>
+          <span class="pager-title">API &amp; Security</span>
+        </a>
+        <a class="next" href="deployment.html">
+          <span class="pager-dir">Next →</span>
+          <span class="pager-title">Deploy &amp; Performance</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" id="docs-toc" aria-label="On this page"></aside>
+  </div>
+</body>
+</html>

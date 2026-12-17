@@ -203,6 +203,7 @@ class AppDB:
                         line TEXT,
                         volume_ml INTEGER,
                         flavor TEXT,
+                        metadata_reviewed INTEGER NOT NULL DEFAULT 0,
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL,
                         UNIQUE(sku_id, packaging_type)
@@ -281,6 +282,14 @@ class AppDB:
                     """
                 )
                 # Safe idempotent schema upgrades for existing app.db files
+                sku_cols = {
+                    r[1] for r in conn.execute("PRAGMA table_info(skus)").fetchall()
+                }
+                if "metadata_reviewed" not in sku_cols:
+                    conn.execute(
+                        "ALTER TABLE skus ADD COLUMN metadata_reviewed INTEGER NOT NULL DEFAULT 0"
+                    )
+
                 scan_cols = {
                     r[1] for r in conn.execute("PRAGMA table_info(scans)").fetchall()
                 }
@@ -417,27 +426,32 @@ class AppDB:
                 (sku_id, packaging_type),
             ).fetchone()
             if existing is not None:
-                return dict(existing)
+                item = dict(existing)
+                item["metadata_reviewed"] = bool(item.get("metadata_reviewed", 0))
+                return item
 
             defaults = generate_clean_sku_metadata(sku_id, packaging_type)
+            has_custom_ext = external_id is not None and bool(external_id.strip())
+            has_custom_name = display_name is not None and bool(display_name.strip())
             chosen_ext = (
                 sanitize_external_id(external_id)
-                if external_id is not None and external_id.strip()
+                if has_custom_ext
                 else self._allocate_unique_external_id_locked(conn, defaults["external_id"])
             )
             chosen_name = (
                 display_name.strip()[:160]
-                if display_name is not None and display_name.strip()
+                if has_custom_name
                 else defaults["display_name"]
             )
+            reviewed = 1 if (has_custom_ext or has_custom_name) else 0
             now = _utc_now_iso()
             try:
                 cur = conn.execute(
                     """
                     INSERT INTO skus (
                         sku_id, packaging_type, external_id, display_name,
-                        brand, line, volume_ml, flavor, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        brand, line, volume_ml, flavor, metadata_reviewed, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         sku_id,
@@ -448,6 +462,7 @@ class AppDB:
                         line if line is not None else defaults["line"],
                         volume_ml if volume_ml is not None else defaults["volume_ml"],
                         flavor if flavor is not None else defaults["flavor"],
+                        reviewed,
                         now,
                         now,
                     ),
@@ -456,7 +471,9 @@ class AppDB:
                 raise DbError(f"SKU external_id '{chosen_ext}' is already in use.") from exc
             conn.commit()
             row = conn.execute("SELECT * FROM skus WHERE id = ?", (cur.lastrowid,)).fetchone()
-            return dict(row)
+            item = dict(row)
+            item["metadata_reviewed"] = bool(item.get("metadata_reviewed", 0))
+            return item
 
     def get_sku(self, sku_id: str, packaging_type: str) -> dict[str, Any] | None:
         self.ensure_initialized()
@@ -464,7 +481,11 @@ class AppDB:
             "SELECT * FROM skus WHERE sku_id = ? AND packaging_type = ?",
             (sku_id, packaging_type),
         ).fetchone()
-        return dict(row) if row is not None else None
+        if row is None:
+            return None
+        item = dict(row)
+        item["metadata_reviewed"] = bool(item.get("metadata_reviewed", 0))
+        return item
 
     def list_skus(self) -> list[dict[str, Any]]:
         self.ensure_initialized()
@@ -487,6 +508,7 @@ class AppDB:
             item["total_images"] = int(item["total_images"] or 0)
             item["indexed_images"] = int(item["indexed_images"] or 0)
             item["pending_images"] = int(item["pending_images"] or 0)
+            item["metadata_reviewed"] = bool(item.get("metadata_reviewed", 0))
             out.append(item)
         return out
 
@@ -497,6 +519,7 @@ class AppDB:
         *,
         external_id: str | None = None,
         display_name: str | None = None,
+        mark_reviewed: bool = True,
     ) -> dict[str, Any]:
         """Update editable metadata (external_id, display_name) without renaming folders."""
         self.ensure_initialized()
@@ -519,21 +542,192 @@ class AppDB:
                 if display_name is not None and display_name.strip()
                 else str(row["display_name"])
             )
+            new_reviewed = 1 if mark_reviewed else int(row["metadata_reviewed"] or 0)
             try:
                 conn.execute(
                     """
                     UPDATE skus
-                    SET external_id = ?, display_name = ?, updated_at = ?
+                    SET external_id = ?, display_name = ?, metadata_reviewed = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (new_ext, new_name, _utc_now_iso(), row["id"]),
+                    (new_ext, new_name, new_reviewed, _utc_now_iso(), row["id"]),
                 )
             except sqlite3.IntegrityError as exc:
                 raise DbError(f"external_id '{new_ext}' is already assigned to another SKU.") from exc
             self._bump_gallery_version_locked(conn)
             conn.commit()
             updated = conn.execute("SELECT * FROM skus WHERE id = ?", (row["id"],)).fetchone()
-            return dict(updated)
+            item = dict(updated)
+            item["metadata_reviewed"] = bool(item.get("metadata_reviewed", 0))
+            return item
+
+    def bulk_update_sku_metadata(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically validate and apply bulk external_id / display_name updates."""
+        self.ensure_initialized()
+        conn = self._get_conn()
+        with self._write_lock:
+            existing_rows = conn.execute("SELECT * FROM skus").fetchall()
+            by_key: dict[tuple[str, str], dict[str, Any]] = {
+                (str(r["sku_id"]), str(r["packaging_type"])): dict(r)
+                for r in existing_rows
+            }
+
+            errors: list[dict[str, Any]] = []
+            seen_keys: set[tuple[str, str]] = set()
+            planned: list[dict[str, Any]] = []
+            unchanged = 0
+
+            for idx, raw in enumerate(rows, start=1):
+                sku_id = str(raw.get("sku_id") or "").strip()
+                packaging = str(raw.get("packaging_type") or "").strip().lower()
+                if not sku_id or not packaging:
+                    errors.append(
+                        {"row": idx, "sku_id": sku_id, "packaging_type": packaging, "error": "Missing sku_id or packaging_type."}
+                    )
+                    continue
+                key = (sku_id, packaging)
+                if key in seen_keys:
+                    errors.append(
+                        {"row": idx, "sku_id": sku_id, "packaging_type": packaging, "error": f"Duplicate SKU row: {packaging}/{sku_id}."}
+                    )
+                    continue
+                seen_keys.add(key)
+
+                cur = by_key.get(key)
+                if cur is None:
+                    errors.append(
+                        {"row": idx, "sku_id": sku_id, "packaging_type": packaging, "error": f"Unknown SKU: {packaging}/{sku_id}."}
+                    )
+                    continue
+
+                raw_ext = raw.get("external_id")
+                raw_name = raw.get("display_name")
+                try:
+                    new_ext = (
+                        sanitize_external_id(str(raw_ext))
+                        if raw_ext is not None and str(raw_ext).strip()
+                        else str(cur["external_id"])
+                    )
+                except DbError as exc:
+                    errors.append({"row": idx, "sku_id": sku_id, "packaging_type": packaging, "error": str(exc)})
+                    continue
+
+                new_name = (
+                    str(raw_name).strip()[:160]
+                    if raw_name is not None and str(raw_name).strip()
+                    else str(cur["display_name"])
+                )
+
+                cur_reviewed = int(cur.get("metadata_reviewed") or 0)
+                raw_rev = raw.get("metadata_reviewed")
+                changed_meta = (new_ext != str(cur["external_id"])) or (new_name != str(cur["display_name"]))
+                if changed_meta:
+                    new_reviewed = 1
+                elif raw_rev is not None and str(raw_rev).strip() != "":
+                    new_reviewed = 1 if str(raw_rev).strip().lower() in ("1", "true", "yes", "y") else 0
+                else:
+                    new_reviewed = cur_reviewed
+
+                if not changed_meta and new_reviewed == cur_reviewed:
+                    unchanged += 1
+                    continue
+
+                planned.append(
+                    {
+                        "row": idx,
+                        "id": int(cur["id"]),
+                        "sku_id": sku_id,
+                        "packaging_type": packaging,
+                        "old_external_id": str(cur["external_id"]),
+                        "external_id": new_ext,
+                        "old_display_name": str(cur["display_name"]),
+                        "display_name": new_name,
+                        "metadata_reviewed": bool(new_reviewed),
+                        "_reviewed_int": new_reviewed,
+                    }
+                )
+
+            # Check cross-row external_id uniqueness against the resulting full table state.
+            planned_by_id = {p["id"]: p for p in planned}
+            owner_by_ext: dict[str, tuple[int, str, str]] = {}
+            for r in existing_rows:
+                rid = int(r["id"])
+                p = planned_by_id.get(rid)
+                final_ext = p["external_id"] if p is not None else str(r["external_id"])
+                if final_ext in owner_by_ext:
+                    other_id, other_pack, other_sku = owner_by_ext[final_ext]
+                    offending = p or planned_by_id.get(other_id)
+                    errors.append(
+                        {
+                            "row": offending["row"] if offending else 0,
+                            "sku_id": str(r["sku_id"]),
+                            "packaging_type": str(r["packaging_type"]),
+                            "error": f"Duplicate external_id '{final_ext}' conflicts with {other_pack}/{other_sku}.",
+                        }
+                    )
+                else:
+                    owner_by_ext[final_ext] = (rid, str(r["packaging_type"]), str(r["sku_id"]))
+
+            changes_out = [
+                {k: v for k, v in p.items() if not k.startswith("_") and k != "id"}
+                for p in planned
+            ]
+            if errors:
+                return {
+                    "dry_run": dry_run,
+                    "ok": False,
+                    "updated": 0,
+                    "unchanged": unchanged,
+                    "errors": errors,
+                    "changes": changes_out,
+                }
+            if dry_run or not planned:
+                return {
+                    "dry_run": dry_run,
+                    "ok": True,
+                    "updated": len(planned),
+                    "unchanged": unchanged,
+                    "errors": [],
+                    "changes": changes_out,
+                }
+
+            now = _utc_now_iso()
+            try:
+                # Two-phase external_id update so swaps (A<->B) never violate UNIQUE(external_id).
+                for p in planned:
+                    if p["external_id"] != p["old_external_id"]:
+                        conn.execute(
+                            "UPDATE skus SET external_id = ? WHERE id = ?",
+                            (f"__bulk_swap_{p['id']}_{now}__", p["id"]),
+                        )
+                for p in planned:
+                    conn.execute(
+                        """
+                        UPDATE skus
+                        SET external_id = ?, display_name = ?, metadata_reviewed = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (p["external_id"], p["display_name"], p["_reviewed_int"], now, p["id"]),
+                    )
+                self._bump_gallery_version_locked(conn)
+                conn.commit()
+            except sqlite3.IntegrityError as exc:
+                conn.rollback()
+                raise DbError(f"Bulk metadata update failed: {exc}") from exc
+
+            return {
+                "dry_run": False,
+                "ok": True,
+                "updated": len(planned),
+                "unchanged": unchanged,
+                "errors": [],
+                "changes": changes_out,
+            }
 
     def rename_sku(
         self,
@@ -557,24 +751,20 @@ class AppDB:
             if row is None:
                 return None
 
-            new_ext = (
-                sanitize_external_id(external_id)
-                if external_id is not None and external_id.strip()
-                else str(row["external_id"])
-            )
-            new_name = (
-                display_name.strip()[:160]
-                if display_name is not None and display_name.strip()
-                else str(row["display_name"])
-            )
+            has_custom_ext = external_id is not None and bool(external_id.strip())
+            has_custom_name = display_name is not None and bool(display_name.strip())
+            new_ext = sanitize_external_id(external_id) if has_custom_ext else str(row["external_id"])
+            new_name = display_name.strip()[:160] if has_custom_name else str(row["display_name"])
+            new_reviewed = 1 if (has_custom_ext or has_custom_name) else int(row["metadata_reviewed"] or 0)
             try:
                 conn.execute(
                     """
                     UPDATE skus
-                    SET sku_id = ?, packaging_type = ?, external_id = ?, display_name = ?, updated_at = ?
+                    SET sku_id = ?, packaging_type = ?, external_id = ?, display_name = ?,
+                        metadata_reviewed = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (new_sku_id, new_packaging_type, new_ext, new_name, _utc_now_iso(), row["id"]),
+                    (new_sku_id, new_packaging_type, new_ext, new_name, new_reviewed, _utc_now_iso(), row["id"]),
                 )
             except sqlite3.IntegrityError as exc:
                 raise DbError(f"Target SKU or external_id already exists.") from exc
@@ -587,7 +777,9 @@ class AppDB:
             self._bump_gallery_version_locked(conn)
             conn.commit()
             updated = conn.execute("SELECT * FROM skus WHERE id = ?", (row["id"],)).fetchone()
-            return dict(updated)
+            item = dict(updated)
+            item["metadata_reviewed"] = bool(item.get("metadata_reviewed", 0))
+            return item
 
     def delete_sku(self, sku_id: str, packaging_type: str) -> bool:
         self.ensure_initialized()

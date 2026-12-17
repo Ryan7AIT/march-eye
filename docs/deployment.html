@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Deploy &amp; Performance · AI Shelf Recognition Docs</title>
+  <meta name="description" content="Production latency waterfall (6.77s to 2.61s), complete VPS and RunPod environment variable reference, persistent SSH tunnel, and RunPod Serverless deployment." />
+  <link rel="stylesheet" href="assets/docs.css" />
+  <script src="assets/docs.js" defer></script>
+</head>
+<body>
+  <div id="docs-header"></div>
+
+  <div class="shell">
+    <nav class="sidebar" id="docs-sidebar" aria-label="Documentation navigation"></nav>
+
+    <main class="content">
+      <div class="breadcrumb">
+        <a href="index.html">Docs</a>
+        <span>/</span>
+        <span>Deploy &amp; Performance</span>
+      </div>
+      <span class="page-eyebrow">06 · Production Operations</span>
+      <h1>Deploy &amp; Performance</h1>
+      <p class="lede">
+        Real production telemetry from OVH VPS (<code>ns550516</code>) + RunPod
+        (<code>NVIDIA RTX 2000 Ada</code>), showing exactly where every millisecond goes, how
+        latency dropped from 6.77s to 2.61s with identical recognition output (110/128), and every
+        tunable environment variable.
+      </p>
+
+      <h2 id="latency-waterfall">Latency Breakdown: 6.77s → 2.61s</h2>
+      <p>
+        Measured on the same dense test photo (<code>58.jpg</code>, 4.4&nbsp;MB, <code>3060×4080</code>,
+        128 detected bottles, 110 recognized / 18 unknown) in <code>logs/perf.jsonl</code>:
+      </p>
+
+      <figure class="figure">
+        <div class="figure-bar">
+          <span>SCHEMA 04 · Live Production Latency Waterfall (58.jpg · 128 Bottles · Exact perf.jsonl)</span>
+          <button type="button" class="zoom-btn">Expand</button>
+        </div>
+        <div class="figure-body">
+          <svg viewBox="0 0 920 275" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stacked horizontal bar chart comparing production latency: 6.77s baseline, 3.27s after L1-L4 optimizations, and 2.61s after SSH tunnel">
+            <!-- Legend -->
+            <rect x="200" y="14" width="12" height="12" rx="3" fill="var(--accent)" />
+            <text x="218" y="24" font-family="var(--font-mono)" font-size="11" fill="var(--ink-2)">GPU Embed (DINOv3)</text>
+
+            <rect x="372" y="14" width="12" height="12" rx="3" fill="var(--amber)" />
+            <text x="390" y="24" font-family="var(--font-mono)" font-size="11" fill="var(--ink-2)">Network / Tunnel RTT</text>
+
+            <rect x="556" y="14" width="12" height="12" rx="3" fill="var(--blue)" />
+            <text x="574" y="24" font-family="var(--font-mono)" font-size="11" fill="var(--ink-2)">Decode + Detect + Crop</text>
+
+            <rect x="748" y="14" width="12" height="12" rx="3" fill="var(--muted)" />
+            <text x="766" y="24" font-family="var(--font-mono)" font-size="11" fill="var(--ink-2)">VPS Resize + Match</text>
+
+            <!-- Grid lines (scale: 1s = 90px, origin x=200) -->
+            <line x1="200" y1="42" x2="200" y2="236" stroke="var(--line-strong)" />
+            <line x1="290" y1="42" x2="290" y2="236" stroke="var(--line)" stroke-dasharray="3 3" />
+            <line x1="380" y1="42" x2="380" y2="236" stroke="var(--line)" stroke-dasharray="3 3" />
+            <line x1="470" y1="42" x2="470" y2="236" stroke="var(--line)" stroke-dasharray="3 3" />
+            <line x1="560" y1="42" x2="560" y2="236" stroke="var(--line)" stroke-dasharray="3 3" />
+            <line x1="650" y1="42" x2="650" y2="236" stroke="var(--line)" stroke-dasharray="3 3" />
+            <line x1="740" y1="42" x2="740" y2="236" stroke="var(--line)" stroke-dasharray="3 3" />
+            <line x1="830" y1="42" x2="830" y2="236" stroke="var(--line)" stroke-dasharray="3 3" />
+
+            <!-- Axis ticks -->
+            <text x="200" y="256" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">0s</text>
+            <text x="290" y="256" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">1s</text>
+            <text x="380" y="256" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">2s</text>
+            <text x="470" y="256" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">3s</text>
+            <text x="560" y="256" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">4s</text>
+            <text x="650" y="256" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">5s</text>
+            <text x="740" y="256" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">6s</text>
+            <text x="830" y="256" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">7s</text>
+
+            <!-- Bar 1: Baseline 6.77s -->
+            <text x="188" y="75" text-anchor="end" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--ink)">1. Baseline (v1)</text>
+            <text x="188" y="92" text-anchor="end" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">FP32 · PIL · Proxy</text>
+            <!-- embed 4.03s = 363px -->
+            <rect x="200" y="58" width="363" height="36" rx="4" fill="var(--accent)" />
+            <text x="381" y="80" text-anchor="middle" font-family="var(--font-mono)" font-size="11" font-weight="700" fill="#ffffff">4.03s embed</text>
+            <!-- network 2.23s = 201px -->
+            <rect x="565" y="58" width="201" height="36" rx="4" fill="var(--amber)" />
+            <text x="665" y="80" text-anchor="middle" font-family="var(--font-mono)" font-size="11" font-weight="700" fill="#ffffff">2.23s net</text>
+            <!-- decode+detect+crop 0.41s = 37px -->
+            <rect x="768" y="58" width="37" height="36" rx="4" fill="var(--blue)" />
+            <!-- vps 0.08s = 8px -->
+            <rect x="807" y="58" width="8" height="36" rx="3" fill="var(--muted)" />
+            <text x="824" y="81" font-family="var(--font-mono)" font-size="13" font-weight="700" fill="var(--ink)">6.77s</text>
+
+            <!-- Bar 2: After L1-L4 3.27s -->
+            <text x="188" y="139" text-anchor="end" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--ink)">2. L1–L4 (Proxy)</text>
+            <text x="188" y="156" text-anchor="end" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">BF16 · OpenCV · 2048px</text>
+            <!-- embed 1.06s = 95px -->
+            <rect x="200" y="122" width="95" height="36" rx="4" fill="var(--accent)" />
+            <text x="247" y="144" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="#ffffff">1.06s</text>
+            <!-- network 1.85s = 166px -->
+            <rect x="297" y="122" width="166" height="36" rx="4" fill="var(--amber)" />
+            <text x="380" y="144" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="#ffffff">1.85s proxy</text>
+            <!-- decode+detect+crop 0.04s = 5px -->
+            <rect x="465" y="122" width="6" height="36" rx="2" fill="var(--blue)" />
+            <!-- vps resize+match 0.32s = 29px -->
+            <rect x="473" y="122" width="29" height="36" rx="3" fill="var(--muted)" />
+            <text x="512" y="145" font-family="var(--font-mono)" font-size="13" font-weight="700" fill="var(--ink)">3.27s  (-52%)</text>
+
+            <!-- Bar 3: SSH Tunnel 2.61s -->
+            <text x="188" y="203" text-anchor="end" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--accent)">3. SSH Tunnel (Live)</text>
+            <text x="188" y="220" text-anchor="end" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">Direct 127.0.0.1:8011</text>
+            <!-- embed 1.06s = 95px -->
+            <rect x="200" y="186" width="95" height="36" rx="4" fill="var(--accent)" />
+            <text x="247" y="208" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="#ffffff">1.06s</text>
+            <!-- network 1.16s = 104px -->
+            <rect x="297" y="186" width="104" height="36" rx="4" fill="var(--amber)" />
+            <text x="349" y="208" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="#ffffff">1.16s</text>
+            <!-- decode+detect+crop 0.03s = 4px -->
+            <rect x="403" y="186" width="5" height="36" rx="2" fill="var(--blue)" />
+            <!-- vps OpenCV resize+match ~0.35s -> ~0.12s -->
+            <rect x="410" y="186" width="28" height="36" rx="3" fill="var(--muted)" />
+            <text x="448" y="209" font-family="var(--font-mono)" font-size="13" font-weight="700" fill="var(--accent)">2.61s  (-61%)</text>
+          </svg>
+        </div>
+        <figcaption class="figure-caption">
+          With OpenCV VPS pre-resize active, VPS resize also drops from ~324 ms (PIL) to ~60–110 ms,
+          bringing warm steady-state latency down toward ~2.35–2.45 s on 128-bottle shelves.
+        </figcaption>
+      </figure>
+
+      <h2 id="topology-video">Deployment Topology Video</h2>
+      <div class="video-slot">
+        <video controls playsinline preload="metadata" poster="assets/images/split-cloud-topology.jpg">
+          <source src="assets/videos/deployment-topology.mp4" type="video/mp4" />
+        </video>
+        <div class="video-fallback">
+          <div class="video-fallback-head">
+            <div>
+              <span class="badge badge-amber">Video Slot 02</span>
+              <span class="video-fallback-title" style="margin-left:8px">Split VPS ↔ RunPod GPU Tunnel &amp; Latency Flow</span>
+            </div>
+            <button type="button" class="copy-btn" data-copy-target="prompt" style="color:var(--ink);border-color:var(--line-strong)">Copy Veo prompt</button>
+          </div>
+          <p style="font-size:0.86rem;margin-bottom:6px">
+            Save the generated clip as <code>docs/assets/videos/deployment-topology.mp4</code> and reload.
+          </p>
+          <div class="video-prompt-box">Clean Swiss isometric 2D technical animation on warm alabaster #FAFAF8 background, 16:9 4K, understated Stripe/Linear editorial style, crisp fine slate outlines, teal #0F766E and muted amber #D97706 accents, zero neon glow. On the left isometric platform sits a minimalist CPU VPS server beside a SQLite cylinder and archive stack. A tiny compressed JPEG packet streams across a smooth emerald-teal encrypted SSH tunnel bridge with a subtle padlock icon into a right-hand isometric GPU rack. Inside the GPU monitor screen, bright teal boxes rapidly scan a beverage shelf and pulse batches through a sleek grid, sending compact float16 vector packets gliding back across the tunnel to the CPU server where a clean minimal latency counter smoothly settles at "2.61s". Calm architectural camera, 8 seconds, seamless precision motion.</div>
+        </div>
+      </div>
+
+      <h2 id="env-reference">Complete Environment Variable Reference</h2>
+      <p>
+        Both the VPS and RunPod load settings from real OS/systemd environment variables first,
+        falling back to a local gitignored <code>.env</code> file via <code>env_loader.py</code>.
+        Copy <a href="../.env.example"><code>.env.example</code></a> on the VPS and
+        <a href="../.env.gpu.example"><code>.env.gpu.example</code></a> on RunPod.
+      </p>
+
+      <h3>VPS Environment Variables (<code>.env</code>)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Variable</th>
+              <th>Default</th>
+              <th>What It Controls</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>GPU_BACKEND</code></td><td><code>local</code></td><td>Inference routing: <code>local</code> | <code>pod</code> | <code>serverless</code>.</td></tr>
+            <tr><td><code>GPU_WORKER_URL</code></td><td><em>empty</em></td><td>RunPod Pod base URL (e.g. <code>http://127.0.0.1:8011</code> via SSH tunnel, or proxy URL).</td></tr>
+            <tr><td><code>GPU_API_KEY</code></td><td><em>empty</em></td><td>Shared secret sent in <code>X-API-Key</code> matching RunPod's <code>GPU_API_KEY</code>.</td></tr>
+            <tr><td><code>GPU_WORKER_TIMEOUT</code></td><td><code>90</code></td><td>HTTP timeout (seconds) for remote GPU inference calls.</td></tr>
+            <tr><td><code>GPU_MAX_RETRIES</code></td><td><code>2</code></td><td>Automatic retries on transient 502/503/504 proxy blips or dropped connections.</td></tr>
+            <tr><td><code>GPU_SEND_MAX_SIDE</code></td><td><code>2048</code></td><td><strong>L3:</strong> OpenCV downscale cap for transport copy only (<code>0</code> disables). Full original is still saved.</td></tr>
+            <tr><td><code>GPU_SEND_QUALITY</code></td><td><code>88</code></td><td>JPEG quality (50–95) for downscaled transport upload.</td></tr>
+            <tr><td><code>GPU_WIRE_DTYPE</code></td><td><code>float16</code></td><td><strong>L4:</strong> Vector return precision (<code>float16</code> halves wire size with &lt;0.0003 cosine delta; <code>float32</code> disables).</td></tr>
+            <tr><td><code>RUNPOD_ENDPOINT_ID</code></td><td><em>empty</em></td><td>RunPod Serverless endpoint ID (when <code>GPU_BACKEND=serverless</code>).</td></tr>
+            <tr><td><code>RUNPOD_API_KEY</code></td><td><em>empty</em></td><td>RunPod Serverless API token.</td></tr>
+            <tr><td><code>RUNPOD_PASS_IMAGE_URL</code></td><td><code>0</code></td><td>Set to <code>1</code> to pass presigned S3/cold-storage HTTPS URLs instead of base64 payloads.</td></tr>
+            <tr><td><code>STORAGE_BACKEND</code></td><td><code>local</code></td><td>Scan archive target: <code>local</code> | <code>s3</code> | <code>cold-storage</code>.</td></tr>
+            <tr><td><code>STORAGE_LOCAL_DIR</code></td><td><code>data/scans</code></td><td>Directory for local originals (+ optional <code>STORAGE_LOCAL_MAX_MB</code>, <code>STORAGE_LOCAL_RETENTION_DAYS</code>).</td></tr>
+            <tr><td><code>S3_BUCKET</code> / <code>S3_ENDPOINT_URL</code></td><td><em>empty</em></td><td>S3 / Cloudflare R2 / MinIO config (+ <code>S3_ACCESS_KEY_ID</code>, <code>S3_SECRET_ACCESS_KEY</code>, <code>S3_REGION</code>, <code>S3_PREFIX</code>).</td></tr>
+            <tr><td><code>COLD_STORAGE_*</code></td><td><code>http</code></td><td>Company archive: <code>PROTOCOL</code> (<code>http|mount|s3|sftp</code>), <code>URL</code>, <code>UPLOAD_METHOD</code>, <code>UPLOAD_PATH</code>, <code>FILE_FIELD</code>, <code>URL_FIELD</code>, <code>API_KEY</code>/<code>TOKEN</code>.</td></tr>
+            <tr><td><code>SHELF_APP_DB</code></td><td><code>data/app.db</code></td><td>Path to unified SQLite WAL database.</td></tr>
+            <tr><td><code>TRUSTED_PROXIES</code></td><td><code>127.0.0.1,::1</code></td><td>Reverse-proxy IPs trusted for <code>X-Forwarded-For</code> rate limiting.</td></tr>
+            <tr><td><code>CORS_ALLOWED_ORIGINS</code></td><td><em>empty</em></td><td>Comma-separated allowed browser CORS origins (empty = same-origin).</td></tr>
+            <tr><td><code>PERF_LOG_PATH</code></td><td><code>logs/perf.jsonl</code></td><td>Rotating performance telemetry file (set to <code>off</code> to disable).</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>RunPod GPU Worker Variables (<code>.env.gpu</code>)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Variable</th>
+              <th>Default</th>
+              <th>What It Controls</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>GPU_API_KEY</code></td><td><em>required</em></td><td>Shared secret validated on every incoming VPS request.</td></tr>
+            <tr><td><code>YOLO_WEIGHTS</code></td><td><code>/workspace/models/best.pt</code></td><td>Path to Stage-1 YOLO weights on RunPod volume.</td></tr>
+            <tr><td><code>EMBEDDER_MODEL</code></td><td><code>/workspace/models/dinov3_sampler</code></td><td>Path to Stage-2 fine-tuned DINOv3 folder.</td></tr>
+            <tr><td><code>EMBEDDER_MODEL_ID</code></td><td><code>runs/dinov3_sampler</code></td><td>Logical ID returned to VPS drift guard (must match <code>gallery_meta.model_id</code>).</td></tr>
+            <tr><td><code>GPU_USE_AMP</code></td><td><code>auto</code></td><td><strong>L1:</strong> <code>auto</code> (BF16 on Ampere/Ada, FP16 on Turing) + YOLO <code>half=True</code>; <code>0</code> kill-switch reverts to FP32.</td></tr>
+            <tr><td><code>GPU_ATTN_IMPL</code></td><td><code>sdpa</code></td><td><strong>L1:</strong> <code>sdpa</code> (fused FlashAttention/cuDNN) or <code>eager</code> fallback.</td></tr>
+            <tr><td><code>GPU_FAST_PREPROCESS</code></td><td><code>1</code></td><td><strong>L2:</strong> <code>1</code> = C++ OpenCV letterbox + GPU uint8 normalization; <code>0</code> = legacy PIL fallback.</td></tr>
+            <tr><td><code>EMBED_BATCH_SIZE</code></td><td><code>64</code></td><td>Crops per CUDA forward batch (auto-picks 64 on ≥12&nbsp;GB VRAM, 32 otherwise).</td></tr>
+            <tr><td><code>YOLO_IMGSZ</code> / <code>YOLO_MAX_DET</code></td><td><code>1024</code> / <code>700</code></td><td>Detector resolution and dense-shelf box cap (+ <code>YOLO_CONF=0.45</code>, <code>YOLO_IOU=0.5</code>, <code>CROP_PAD=0.05</code>).</td></tr>
+            <tr><td><code>GPU_SKIP_WARMUP</code></td><td><code>0</code></td><td>Set to <code>1</code> only for debugging; keep <code>0</code> so 1:1, 3:4, and 4:3 YOLO shapes pre-compile at startup.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="runpod-pod">RunPod GPU Pod + Persistent SSH Tunnel</h2>
+      <p>
+        Routing through <code>https://&lt;pod-id&gt;-8000.proxy.runpod.net</code> adds ~950&nbsp;ms of
+        proxy overhead on every single HTTP request. Forwarding RunPod's port <code>8000</code>
+        directly over an encrypted SSH tunnel cuts empty health RTT from <code>950 ms → 272 ms</code>
+        and drops total dense-shelf latency from <code>3.27s → 2.61s</code>:
+      </p>
+      <div class="code-block">
+        <div class="code-header">
+          <span>/etc/systemd/system/runpod-tunnel.service (on OVH VPS)</span>
+          <button type="button" class="copy-btn" data-copy-target="code">Copy</button>
+        </div>
+        <pre><code>[Unit]
+Description=Persistent SSH tunnel to RunPod GPU worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=shelf
+ExecStart=/usr/bin/ssh -NT -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -L 127.0.0.1:8011:127.0.0.1:8000 \
+  -p &lt;RUNPOD_SSH_PORT&gt; root@&lt;RUNPOD_PUBLIC_IP&gt;
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target</code></pre>
+      </div>
+      <p>
+        Then set <code>GPU_BACKEND=pod</code> and <code>GPU_WORKER_URL=http://127.0.0.1:8011</code>
+        in the VPS <code>.env</code> and restart the FastAPI service.
+      </p>
+
+      <h2 id="runpod-serverless">RunPod Serverless Deployment (<code>Dockerfile.gpu</code>)</h2>
+      <ol>
+        <li>Create a RunPod <strong>Network Volume</strong> and copy your weights under <code>/runpod-volume/models/best.pt</code> and <code>/runpod-volume/models/dinov3_sampler/</code>.</li>
+        <li>Build and push <code>Dockerfile.gpu</code> to Docker Hub / GHCR: <code>docker build -f Dockerfile.gpu -t youruser/shelf-gpu:v2 . &amp;&amp; docker push youruser/shelf-gpu:v2</code>.</li>
+        <li>In RunPod Serverless, create a new Endpoint pointing to that image, attach the Network Volume, set <code>YOLO_WEIGHTS</code>, <code>EMBEDDER_MODEL</code>, <code>EMBEDDER_MODEL_ID=runs/dinov3_sampler</code>, and pick <code>min_workers=0</code> (<code>$0</code> idle) or <code>min_workers=1</code> (zero cold start).</li>
+        <li>On the VPS <code>.env</code>, switch <code>GPU_BACKEND=serverless</code> and set <code>RUNPOD_ENDPOINT_ID</code> + <code>RUNPOD_API_KEY</code>.</li>
+      </ol>
+
+      <h2 id="troubleshooting">Production Troubleshooting</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Symptom</th>
+              <th>Cause</th>
+              <th>Fix</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>HTTP <code>503</code>: <em>GPU worker model mismatch</em></td>
+              <td>RunPod <code>EMBEDDER_MODEL_ID</code> differs from VPS <code>gallery_meta.model_id</code>.</td>
+              <td>Align <code>EMBEDDER_MODEL</code> &amp; <code>EMBEDDER_MODEL_ID</code> on RunPod (e.g. <code>runs/dinov3_sampler</code>) and restart worker.</td>
+            </tr>
+            <tr>
+              <td>First scan takes ~9s (5.7s in <code>detect</code>), second takes 2.6s</td>
+              <td>cuDNN autotuning compiled the portrait shape lazily (warmup skipped or old worker code).</td>
+              <td>Ensure <code>GPU_SKIP_WARMUP=0</code> and updated <code>gpu_worker.py</code> with 3-shape warmup (1:1, 3:4, 4:3) is deployed.</td>
+            </tr>
+            <tr>
+              <td>HTTP <code>404</code> from <code>proxy.runpod.net</code></td>
+              <td>RunPod Pod stopped or worker process crashed.</td>
+              <td>SSH into pod and verify <code>curl http://127.0.0.1:8000/health</code>; verify <code>GPU_MAX_RETRIES=2</code>.</td>
+            </tr>
+            <tr>
+              <td><code>CUDA out of memory</code> on local 2&nbsp;GB laptop</td>
+              <td><code>EMBED_BATCH_SIZE</code> too high for small VRAM.</td>
+              <td>Leave <code>EMBED_BATCH_SIZE=4</code> (auto-capped on ≤3&nbsp;GB GPUs with automatic halving backoff in <code>embed_gallery.py</code>).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <nav class="pager" aria-label="Page navigation">
+        <a href="codebase.html">
+          <span class="pager-dir">← Previous</span>
+          <span class="pager-title">Codebase Map</span>
+        </a>
+        <a class="next" href="contributing.html">
+          <span class="pager-dir">Next →</span>
+          <span class="pager-title">Roadmap &amp; Contributing</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" id="docs-toc" aria-label="On this page"></aside>
+  </div>
+</body>
+</html>

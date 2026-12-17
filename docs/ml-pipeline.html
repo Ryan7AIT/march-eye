@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ML &amp; Counting Pipeline · AI Shelf Recognition Docs</title>
+  <meta name="description" content="Two-stage retail vision pipeline: 1-class YOLO, nested-box IoA deduplication, DINOv3 BF16/SDPA embeddings, direct vectorized prototype scoring, and shelf-row size tie-breaking." />
+  <link rel="stylesheet" href="assets/docs.css" />
+  <script src="assets/docs.js" defer></script>
+</head>
+<body>
+  <div id="docs-header"></div>
+
+  <div class="shell">
+    <nav class="sidebar" id="docs-sidebar" aria-label="Documentation navigation"></nav>
+
+    <main class="content">
+      <div class="breadcrumb">
+        <a href="index.html">Docs</a>
+        <span>/</span>
+        <span>ML &amp; Counting Pipeline</span>
+      </div>
+      <span class="page-eyebrow">02 · Computer Vision Engine</span>
+      <h1>ML &amp; Counting Pipeline</h1>
+      <p class="lede">
+        Every shelf photo passes through six deterministic computer-vision stages designed to handle
+        dense 100+ bottle aisles, look-alike flavor variants, different bottle sizes, and weekly
+        catalog additions without model retraining.
+      </p>
+
+      <figure class="figure">
+        <div class="figure-bar">
+          <span>SCHEMA 02 · End-to-End 2-Stage Vision &amp; Post-Processing Pipeline</span>
+          <button type="button" class="zoom-btn">Expand</button>
+        </div>
+        <div class="figure-body">
+          <svg viewBox="0 0 940 310" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Six-step ML pipeline from EXIF-corrected shelf photo through YOLO, IoA Dedup, DINOv3 BF16, Vectorized Prototypes, Shelf-Row Tie-Breaker to Counts">
+            <defs>
+              <marker id="ml-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
+              </marker>
+            </defs>
+
+            <!-- Row 1: GPU Worker Band -->
+            <rect x="14" y="14" width="912" height="126" rx="10" fill="var(--bg-subtle)" stroke="var(--amber-border)" stroke-width="1.4" />
+            <text x="28" y="34" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="var(--amber)">RUNPOD GPU WORKER (gpu_worker.py · Stateless)</text>
+
+            <!-- Step 1 -->
+            <rect x="28" y="48" width="190" height="76" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <text x="40" y="68" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--muted)">STEP 1 · ~11 ms</text>
+            <text x="40" y="86" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--ink)">1-Class YOLO Detect</text>
+            <text x="40" y="103" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">imgsz=1024 · max_det=700</text>
+            <text x="40" y="116" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">FP16 half=True</text>
+
+            <line x1="218" y1="86" x2="250" y2="86" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#ml-arr)" />
+
+            <!-- Step 2 -->
+            <rect x="256" y="48" width="204" height="76" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <text x="268" y="68" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--muted)">STEP 2 · ~8 ms</text>
+            <text x="268" y="86" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--ink)">Padded Crop + Letterbox</text>
+            <text x="268" y="103" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">5% pad · 224×640 canvas</text>
+            <text x="268" y="116" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">C++ OpenCV uint8 → GPU</text>
+
+            <line x1="460" y1="86" x2="492" y2="86" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#ml-arr)" />
+
+            <!-- Step 3 -->
+            <rect x="498" y="48" width="222" height="76" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.4" />
+            <text x="510" y="68" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--accent)">STEP 3 · ~1.05s (128 crops)</text>
+            <text x="510" y="86" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--ink)">DINOv3 Sampler Embed</text>
+            <text x="510" y="103" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">BF16 autocast · PyTorch SDPA</text>
+            <text x="510" y="116" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">batch=64 · L2-norm fp32</text>
+
+            <line x1="720" y1="86" x2="752" y2="86" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#ml-arr)" />
+
+            <!-- Wire pack -->
+            <rect x="758" y="48" width="152" height="76" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <text x="770" y="68" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--muted)">WIRE PACK</text>
+            <text x="770" y="86" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--ink)">Float16 Vectors</text>
+            <text x="770" y="103" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">(N, 768) b64 · ~262 KB</text>
+            <text x="770" y="116" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">+ model_id guard</text>
+
+            <!-- Connector down -->
+            <path d="M 834 124 L 834 152 L 122 152 L 122 178" fill="none" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#ml-arr)" />
+
+            <!-- Row 2: VPS Band -->
+            <rect x="14" y="168" width="912" height="128" rx="10" fill="var(--bg-subtle)" stroke="var(--accent-border)" stroke-width="1.4" />
+            <text x="28" y="188" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="var(--accent)">CPU VPS (pipeline.py + recognize.py · ~21 ms total)</text>
+
+            <!-- Step 4 -->
+            <rect x="28" y="202" width="192" height="78" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <text x="40" y="222" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--muted)">STEP 4 · &lt;1 ms</text>
+            <text x="40" y="240" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--ink)">IoA Nested-Box Dedup</text>
+            <text x="40" y="257" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">IoA ≥ 0.85 drops inner</text>
+            <text x="40" y="270" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">label/cap sub-boxes</text>
+
+            <line x1="220" y1="241" x2="252" y2="241" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#ml-arr)" />
+
+            <!-- Step 5 -->
+            <rect x="258" y="202" width="218" height="78" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.4" />
+            <text x="270" y="222" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--accent)">STEP 5 · ~18 ms</text>
+            <text x="270" y="240" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--ink)">Vectorized Prototypes</text>
+            <text x="270" y="257" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">1–3 k-means protos / SKU</text>
+            <text x="270" y="270" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">Exact BLAS matmul + margin</text>
+
+            <line x1="476" y1="241" x2="508" y2="241" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#ml-arr)" />
+
+            <!-- Step 6 -->
+            <rect x="514" y="202" width="206" height="78" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <text x="526" y="222" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--muted)">STEP 6 · ~2 ms</text>
+            <text x="526" y="240" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--ink)">Shelf-Row Tie-Breaker</text>
+            <text x="526" y="257" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">Row cluster + box height</text>
+            <text x="526" y="270" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">Resolves 1.25L vs 2L ties</text>
+
+            <line x1="720" y1="241" x2="752" y2="241" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#ml-arr)" />
+
+            <!-- Output -->
+            <rect x="758" y="202" width="152" height="78" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4" />
+            <text x="770" y="222" font-family="var(--font-mono)" font-size="10" font-weight="700" fill="var(--accent)">OUTPUT</text>
+            <text x="770" y="240" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--ink)">Counts + Quality</text>
+            <text x="770" y="257" font-family="var(--font-mono)" font-size="10" fill="var(--ink-2)">external_id · facings</text>
+            <text x="770" y="270" font-family="var(--font-mono)" font-size="10" fill="var(--ink-2)">needs_review flags</text>
+          </svg>
+        </div>
+        <figcaption class="figure-caption">
+          Every stage exposes millisecond timings in <code>timings_ms</code> and <code>logs/perf.jsonl</code>.
+        </figcaption>
+      </figure>
+
+      <h2 id="stage1">Stage 1: 1-Class YOLO Detector</h2>
+      <p>
+        Stage 1 uses a single-class YOLO model (<code>nc=1</code>, class <code>object</code>)
+        pre-trained on <strong>SKU-110K</strong> and fine-tuned on real store shelves. Packaging type
+        (<code>bottle</code>, <code>can</code>, <code>carton</code>) is deliberately <em>not</em> a
+        detector class—it is inherited from the matched Stage-2 SKU catalog entry.
+      </p>
+      <ul>
+        <li><strong>Dense-aisle cap (<code>YOLO_MAX_DET=700</code>):</strong> Ultralytics defaults to <code>max_det=300</code>, which silently drops bottles on wide supermarket aisles.</li>
+        <li><strong>Inference settings:</strong> <code>imgsz=1024</code>, <code>conf=0.45</code>, <code>iou=0.5</code>, and <code>half=True</code> (FP16) on CUDA.</li>
+        <li><strong>Multi-shape startup warmup:</strong> At boot, <code>gpu_worker.py</code> runs three dummy YOLO passes—<code>1024×1024</code> (square), <code>768×1024</code> (portrait 3:4), and <code>1024×768</code> (landscape 4:3)—so cuDNN autotuning compiles all real phone aspect ratios before the first user upload arrives (eliminating the ~5.7s first-request stall).</li>
+      </ul>
+
+      <h2 id="ioa-dedup">Nested-Box IoA Deduplication</h2>
+      <p>
+        Standard YOLO Non-Maximum Suppression (NMS) only suppresses overlapping boxes whose
+        <strong>Intersection over Union (IoU)</strong> exceeds <code>0.5</code>. On retail bottles,
+        YOLO occasionally fires both a full-bottle box <em>and</em> a smaller inner box around a
+        prominent front label or bottle cap. Because the inner box is tiny, <code>IoU</code> stays
+        around <code>0.20</code> and NMS leaves both boxes alive—causing phantom double-counts.
+      </p>
+      <p>
+        <code>pipeline.py</code> runs a lightweight post-detection pass computing
+        <strong>Intersection over Smaller Area (IoA)</strong>:
+      </p>
+      <div class="code-block">
+        <div class="code-header">
+          <span>IoA Nested-Box Rule · pipeline.py:deduplicate_nested_boxes()</span>
+          <button type="button" class="copy-btn" data-copy-target="code">Copy</button>
+        </div>
+        <pre><code>IoA(A, B) = Area(A ∩ B) / min(Area(A), Area(B))
+
+# When IoA >= 0.85 and smaller_area < 0.75 * larger_area:
+# drop the inner box (label/cap artifact), keep the outer bottle box.</code></pre>
+      </div>
+
+      <h2 id="stage2">Stage 2: Fine-Tuned DINOv3 Embedder</h2>
+      <p>
+        Each surviving bounding box is padded by <code>5%</code> (<code>CROP_PAD=0.05</code>),
+        cropped directly from the decoded image, and letterboxed onto a <strong>224×640</strong>
+        portrait canvas (snapped from <code>224×644</code> to align with DINOv3's 16×16 patch grid)
+        before encoding with <code>runs/dinov3_sampler</code> into a 768-dimensional L2-normalized vector.
+      </p>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Mixed Precision &amp; SDPA (L1)</h3>
+          <p>
+            On Ampere/Ada GPUs (RTX 2000 Ada, L4, A4000), DINOv3 runs inside
+            <code>torch.autocast("cuda", dtype=torch.bfloat16)</code> with PyTorch native
+            <code>attn_implementation="sdpa"</code> (FlashAttention / cuDNN fused kernels), keeping
+            final L2 normalization in FP32. Controllable via <code>GPU_USE_AMP=auto|bf16|fp16|0</code>
+            and <code>GPU_ATTN_IMPL=sdpa|eager</code>.
+          </p>
+        </div>
+        <div class="card">
+          <h3>C++ OpenCV + GPU Norm (L2)</h3>
+          <p>
+            Legacy code JPEG-encoded every crop, decoded it with PIL, and normalized float32 arrays
+            on CPU. With <code>GPU_FAST_PREPROCESS=1</code>, <code>gpu_worker.py</code> letterboxes
+            crops in C++ OpenCV, streams 4× smaller <code>uint8</code> tensors to CUDA, and runs
+            ImageNet mean/std normalization on the GPU—cutting 128-crop embedding from 4.03s to 1.05s.
+          </p>
+        </div>
+      </div>
+
+      <details class="deep-dive">
+        <summary>Local low-VRAM GPU protection (2 GB–3 GB laptops)</summary>
+        <div class="deep-dive-body">
+          <p>
+            When running locally with <code>GPU_BACKEND=local</code> on small GPUs (e.g., 2 GB VRAM),
+            embedding 80+ detections in a single batch triggers <code>torch.OutOfMemoryError</code>.
+            <code>embed_gallery.py:embed_pils()</code> automatically:
+          </p>
+          <ul>
+            <li>Auto-caps default <code>EMBED_BATCH_SIZE</code> to <code>4</code> when total VRAM ≤ 3&nbsp;GB (and <code>64</code> on ≥12&nbsp;GB datacenter GPUs).</li>
+            <li>Wraps forward passes in adaptive OOM backoff: if a batch still OOMs, it frees CUDA cache, halves the chunk size down to <code>1</code>, and retries seamlessly.</li>
+          </ul>
+        </div>
+      </details>
+
+      <h2 id="prototypes">Direct Vectorized Prototype Scoring</h2>
+      <p>
+        In v1, every reference photo in the gallery was indexed directly in FAISS and queried with
+        top-k search. That created a hidden accuracy defect: <strong>the 32-image margin bypass bug</strong>.
+        If SKU A had 32 reference photos and SKU B had 2, all top-20 neighbors of an ambiguous bottle
+        came from SKU A—so no runner-up SKU ever appeared in the top-k window, making the margin
+        check pass falsely!
+      </p>
+      <p>
+        v2 replaces raw-neighbor voting with <strong>per-SKU k-means prototypes</strong>
+        (<code>recognize.py</code>):
+      </p>
+      <ul>
+        <li><strong>1–3 prototypes per SKU:</strong> Reference embeddings for each <code>(sku_id, packaging)</code> are clustered into up to 3 L2-normalized centroids (capturing front, angled, and multi-pack looks while preventing high-count SKUs from dominating).</li>
+        <li><strong>Exact full-catalog BLAS matmul:</strong> With 269 SKUs (~450 prototypes × 768 dims = ~1.3&nbsp;MB), a single NumPy BLAS matrix multiply <code>scores = query_vecs @ proto_matrix.T</code> scores <em>every</em> SKU in ~18&nbsp;ms with guaranteed exact 1st-best and 2nd-best SKU scores.</li>
+        <li><strong>Dual acceptance gate:</strong> A crop is assigned to the top SKU only if <code>top1_sim ≥ threshold</code> (default <code>0.50</code>) <em>and</em> <code>top1_sim − top2_sim ≥ margin</code> (default <code>0.010</code>); otherwise it is tagged <code>unknown</code>.</li>
+      </ul>
+
+      <h2 id="size-siblings">Shelf-Row &amp; Box-Height Size Tie-Breaker</h2>
+      <p>
+        Because DINOv3 crops are resized to a fixed <code>224×640</code> canvas, two bottles with
+        identical labels in different sizes (e.g., <strong>1.25L</strong> vs <strong>2L</strong> of
+        the same soda) look nearly identical in visual embedding space.
+      </p>
+      <p>
+        <code>sku_attributes.py</code> parses canonical product family and volume metadata (e.g.,
+        <code>1.25L</code>, <code>2L</code>, <code>33cl</code>) from SKU names, and
+        <code>recognize.py:refine_size_siblings()</code> uses real shelf geometry to break close ties:
+      </p>
+      <ol>
+        <li><strong>Row clustering:</strong> Detections are grouped into horizontal shelf rows by vertical box center <code>cy</code> and median box height.</li>
+        <li><strong>Physical height ratio:</strong> Within the same row (or comparing against confident reference bottles of the same brand), taller bounding boxes bias toward the larger volume sibling and shorter boxes toward the smaller sibling.</li>
+        <li><strong>Spatial neighbor continuity:</strong> Retail planograms stock identical SKUs in contiguous horizontal facings—isolated single-bottle flips inside a uniform row of high-confidence neighbors are stabilized when cosine scores are within the tie band.</li>
+      </ol>
+
+      <h2 id="exif-quality">EXIF Orientation &amp; Scan Quality Gate</h2>
+      <p>
+        Smartphones store portrait photos as landscape pixels plus an EXIF rotation tag. Ignoring
+        EXIF feeds sideways bottles to YOLO and DINOv3, tanking recall. All four entry points
+        (<code>upload_utils.py</code>, <code>remote_gpu.py</code>, <code>gpu_worker.py</code>,
+        <code>embed_gallery.py</code>) now normalize orientation via <code>ImageOps.exif_transpose()</code>
+        or OpenCV's EXIF-aware decoder before inference or storage.
+      </p>
+      <p>
+        Each analysis also computes a structured <code>quality</code> block and top-level
+        <code>needs_review</code> boolean flagging:
+      </p>
+      <ul>
+        <li><code>blurry</code> (Laplacian variance below threshold)</li>
+        <li><code>too_dark</code> / <code>overexposed</code> (mean luma out of bounds)</li>
+        <li><code>high_unknown_ratio</code> (&gt;40% of detected items unrecognized)</li>
+        <li><code>low_avg_confidence</code> (mean matched cosine score below floor)</li>
+      </ul>
+
+      <h2 id="training">Training &amp; Evaluation Workflow</h2>
+      <p>
+        Training scripts live at the repo root and are run offline on a GPU machine; only exported
+        weights (<code>best.pt</code> and <code>runs/dinov3_sampler/</code>) are pushed to RunPod.
+      </p>
+
+      <div class="code-block">
+        <div class="code-header">
+          <span>Offline Training, Gallery Rebuild &amp; Evaluation Commands</span>
+          <button type="button" class="copy-btn" data-copy-target="code">Copy</button>
+        </div>
+        <pre><code># 1. Train or fine-tune Stage-1 1-class detector on SKU-110K / store shelves
+python train_yolo.py --epochs 20 --imgsz 1024 --batch 4 --device 0
+python fine_tune_yolo.py
+
+# 2. Fine-tune Stage-2 DINOv3 metric-learning embedder (PK sampler + ArcFace/SubCenter)
+python train_embedder.py
+
+# 3. Rebuild full gallery vectors from data/single_products/
+python embed_gallery.py --source data/single_products --out gallery --model runs/dinov3_sampler
+
+# 4. Run Stage-2 similarity & margin benchmark on evaluation crops
+python eval_similarity.py
+python benchmark_stage2.py</code></pre>
+      </div>
+
+      <nav class="pager" aria-label="Page navigation">
+        <a href="architecture.html">
+          <span class="pager-dir">← Previous</span>
+          <span class="pager-title">System Architecture</span>
+        </a>
+        <a class="next" href="data-storage.html">
+          <span class="pager-dir">Next →</span>
+          <span class="pager-title">Database &amp; Storage</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" id="docs-toc" aria-label="On this page"></aside>
+  </div>
+</body>
+</html>

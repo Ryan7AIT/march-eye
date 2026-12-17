@@ -67,6 +67,8 @@ class SaveCropRequest(BaseModel):
     det_id: int | None = Field(None)
     sku_id: str = Field(..., min_length=1)
     packaging_type: str = Field(..., min_length=1)
+    display_name: str | None = Field(None, max_length=160)
+    external_id: str | None = Field(None, max_length=120)
 
 
 def _content_type_for_key(image_key: str) -> str:
@@ -426,8 +428,26 @@ async def gallery(request: Request):
 
 
 @app.get("/api/skus")
-async def skus():
-    return {"skus": list_skus(GALLERY_MEDIA_ROOT)}
+async def skus(request: Request):
+    app_db = getattr(request.app.state, "db", None)
+    db_map: dict[tuple[str, str], dict] = {}
+    if app_db is not None:
+        for row in app_db.list_skus():
+            db_map[(row["packaging_type"], row["sku_id"])] = row
+    items = []
+    for row in list_skus(GALLERY_MEDIA_ROOT):
+        info = db_map.get((row["packaging_type"], row["sku_id"]))
+        items.append(
+            {
+                "sku_id": row["sku_id"],
+                "packaging_type": row["packaging_type"],
+                "external_id": info["external_id"] if info else None,
+                "display_name": info["display_name"] if info else None,
+                "metadata_reviewed": bool(info.get("metadata_reviewed", False)) if info else False,
+            }
+        )
+    items.sort(key=lambda r: ((r["display_name"] or r["sku_id"]).lower(), r["packaging_type"]))
+    return {"skus": items}
 
 
 @app.post("/api/save-crop")
@@ -485,7 +505,22 @@ async def save_crop_api(request: Request, body: SaveCropRequest):
         except EnrollError as exc:
             raise HTTPException(400, str(exc))
 
-    # 3) Unified live gallery embedding + DB sync (never split-brain).
+    # 3) Ensure SKU metadata (custom designation / external_id for newly created SKUs)
+    if app_db is not None:
+        try:
+            db_sku = app_db.ensure_sku(
+                result["sku_id"],
+                result["packaging_type"],
+                external_id=body.external_id,
+                display_name=body.display_name,
+            )
+            result["external_id"] = db_sku["external_id"]
+            result["display_name"] = db_sku["display_name"]
+            result["metadata_reviewed"] = bool(db_sku.get("metadata_reviewed", False))
+        except Exception as exc:
+            raise HTTPException(400, str(exc))
+
+    # 4) Unified live gallery embedding + DB sync (never split-brain).
     indexed = False
     index_warning = None
     if not result.get("already_existed"):

@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Database &amp; Storage · AI Shelf Recognition Docs</title>
+  <meta name="description" content="Unified SQLite WAL schema (data/app.db), editable external product IDs, pluggable local/s3/cold-storage backends, and on-demand cropping." />
+  <link rel="stylesheet" href="assets/docs.css" />
+  <script src="assets/docs.js" defer></script>
+</head>
+<body>
+  <div id="docs-header"></div>
+
+  <div class="shell">
+    <nav class="sidebar" id="docs-sidebar" aria-label="Documentation navigation"></nav>
+
+    <main class="content">
+      <div class="breadcrumb">
+        <a href="index.html">Docs</a>
+        <span>/</span>
+        <span>Database &amp; Storage</span>
+      </div>
+      <span class="page-eyebrow">03 · Persistence &amp; Media</span>
+      <h1>Database &amp; Storage</h1>
+      <p class="lede">
+        All catalog metadata, 768-dim reference vectors, auth credentials, API keys, and scan audit
+        history live in one ACID SQLite WAL database (<code>data/app.db</code>), while shelf photos
+        are stored once via a pluggable storage backend (<code>local</code>, <code>s3</code>, or
+        <code>cold-storage</code>).
+      </p>
+
+      <h2 id="er-schema">Unified SQLite WAL Schema (<code>data/app.db</code>)</h2>
+      <p>
+        Before v2, state was scattered across <code>gallery/faiss.index</code>,
+        <code>gallery/metadata.json</code>, <code>data/auth.db</code>, and rolling
+        <code>tmp/web/&lt;request_id&gt;/</code> folders—making crashes mid-write leave the index
+        out of sync with disk. <code>db.py</code> consolidates everything into 8 normalized tables
+        with <code>PRAGMA journal_mode=WAL</code>, <code>foreign_keys=ON</code>, and
+        <code>busy_timeout=5000</code>.
+      </p>
+
+      <figure class="figure">
+        <div class="figure-bar">
+          <span>SCHEMA 03 · Entity-Relationship Diagram (data/app.db · 8 Tables)</span>
+          <button type="button" class="zoom-btn">Expand</button>
+        </div>
+        <div class="figure-body">
+          <svg viewBox="0 0 940 500" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Entity relationship diagram of data/app.db showing users, sessions, api_keys, skus, gallery_images, gallery_meta, scans, and scan_detections">
+            <defs>
+              <marker id="er-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
+              </marker>
+            </defs>
+
+            <!-- AUTH GROUP -->
+            <rect x="14" y="14" width="286" height="470" rx="10" fill="var(--bg-subtle)" stroke="var(--line)" />
+            <text x="28" y="34" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="var(--muted)">IDENTITY &amp; ACCESS</text>
+
+            <!-- users -->
+            <rect x="28" y="48" width="258" height="122" rx="8" fill="var(--surface)" stroke="var(--blue-border)" stroke-width="1.4" />
+            <rect x="28" y="48" width="258" height="28" rx="8" fill="var(--blue-soft)" />
+            <text x="40" y="66" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--blue)">users</text>
+            <text x="40" y="92" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink)">PK  id · username (UNIQUE)</text>
+            <text x="40" y="110" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    password_hash (PBKDF2-SHA256)</text>
+            <text x="40" y="128" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    role (admin|user) · is_active</text>
+            <text x="40" y="146" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    created_at · last_login</text>
+
+            <!-- sessions -->
+            <rect x="28" y="196" width="258" height="114" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <rect x="28" y="196" width="258" height="28" rx="8" fill="var(--bg-subtle)" />
+            <text x="40" y="214" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--ink)">sessions</text>
+            <text x="40" y="240" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink)">PK  token_hash (SHA-256)</text>
+            <text x="40" y="258" font-family="var(--font-mono)" font-size="10.5" fill="var(--accent)">FK  user_id → users.id</text>
+            <text x="40" y="276" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    expires_at · created_at</text>
+            <text x="40" y="294" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    ip_address · user_agent</text>
+
+            <!-- api_keys -->
+            <rect x="28" y="336" width="258" height="134" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.4" />
+            <rect x="28" y="336" width="258" height="28" rx="8" fill="var(--accent-soft)" />
+            <text x="40" y="354" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--accent)">api_keys</text>
+            <text x="40" y="380" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink)">PK  id · key_prefix (display)</text>
+            <text x="40" y="398" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    key_hash (SHA-256 UNIQUE)</text>
+            <text x="40" y="416" font-family="var(--font-mono)" font-size="10.5" fill="var(--accent)">    scope ('analyze' | 'admin')</text>
+            <text x="40" y="434" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    name · created_by · revoked_at</text>
+            <text x="40" y="452" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    last_used_at</text>
+
+            <line x1="157" y1="170" x2="157" y2="194" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#er-arr)" />
+
+            <!-- CATALOG GROUP -->
+            <rect x="318" y="14" width="298" height="470" rx="10" fill="var(--bg-subtle)" stroke="var(--line)" />
+            <text x="332" y="34" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="var(--muted)">CATALOG &amp; VECTOR GALLERY</text>
+
+            <!-- skus -->
+            <rect x="332" y="48" width="270" height="142" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.4" />
+            <rect x="332" y="48" width="270" height="28" rx="8" fill="var(--accent-soft)" />
+            <text x="344" y="66" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--accent)">skus</text>
+            <text x="344" y="92" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink)">PK  id</text>
+            <text x="344" y="110" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink)">UQ  (folder_slug, packaging)</text>
+            <text x="344" y="128" font-family="var(--font-mono)" font-size="10.5" fill="var(--accent)">    external_id (editable ERP ID)</text>
+            <text x="344" y="146" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    display_name · brand · size_label</text>
+            <text x="344" y="164" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    created_at · updated_at</text>
+
+            <!-- gallery_images -->
+            <rect x="332" y="216" width="270" height="138" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <rect x="332" y="216" width="270" height="28" rx="8" fill="var(--bg-subtle)" />
+            <text x="344" y="234" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--ink)">gallery_images</text>
+            <text x="344" y="260" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink)">PK  id</text>
+            <text x="344" y="278" font-family="var(--font-mono)" font-size="10.5" fill="var(--accent)">FK  sku_id → skus.id (CASCADE)</text>
+            <text x="344" y="296" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    image_path (UNIQUE) · sha256</text>
+            <text x="344" y="314" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-2)">    embedding (768×fp32 BLOB)</text>
+            <text x="344" y="332" font-family="var(--font-mono)" font-size="10.5" fill="var(--amber)">    status ('indexed'|'pending_embed')</text>
+
+            <!-- gallery_meta -->
+            <rect x="332" y="378" width="270" height="92" rx="8" fill="var(--surface)" stroke="var(--amber-border)" stroke-width="1.4" />
+            <rect x="332" y="378" width="270" height="28" rx="8" fill="var(--amber-soft)" />
+            <text x="344" y="396" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--amber)">gallery_meta (singleton)</text>
+            <text x="344" y="422" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink)">    version (INT · snapshot trigger)</text>
+            <text x="344" y="440" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    model_id · embed_dim (768)</text>
+            <text x="344" y="456" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    updated_at</text>
+
+            <line x1="467" y1="190" x2="467" y2="214" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#er-arr)" />
+
+            <!-- SCANS GROUP -->
+            <rect x="634" y="14" width="292" height="470" rx="10" fill="var(--bg-subtle)" stroke="var(--line)" />
+            <text x="648" y="34" font-family="var(--font-mono)" font-size="10.5" font-weight="700" fill="var(--muted)">SCAN AUDIT &amp; COUNTS</text>
+
+            <!-- scans -->
+            <rect x="648" y="48" width="264" height="196" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.4" />
+            <rect x="648" y="48" width="264" height="28" rx="8" fill="var(--accent-soft)" />
+            <text x="660" y="66" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--accent)">scans</text>
+            <text x="660" y="92" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink)">PK  request_id</text>
+            <text x="660" y="110" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    created_at · client_label</text>
+            <text x="660" y="128" font-family="var(--font-mono)" font-size="10.5" fill="var(--amber)">    storage_backend · image_key</text>
+            <text x="660" y="146" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    image_width · image_height</text>
+            <text x="660" y="164" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    n_detections · n_recognized</text>
+            <text x="660" y="182" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    n_unknown · needs_review</text>
+            <text x="660" y="200" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    quality_json · counts_json</text>
+            <text x="660" y="218" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    timings_json · gallery_version</text>
+
+            <!-- scan_detections -->
+            <rect x="648" y="274" width="264" height="196" rx="8" fill="var(--surface)" stroke="var(--line-strong)" />
+            <rect x="648" y="274" width="264" height="28" rx="8" fill="var(--bg-subtle)" />
+            <text x="660" y="292" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--ink)">scan_detections</text>
+            <text x="660" y="318" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink)">PK  (request_id, det_id)</text>
+            <text x="660" y="336" font-family="var(--font-mono)" font-size="10.5" fill="var(--accent)">FK  request_id → scans (CASCADE)</text>
+            <text x="660" y="354" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    x1 · y1 · x2 · y2 · det_conf</text>
+            <text x="660" y="372" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    sku_id · packaging · external_id</text>
+            <text x="660" y="390" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    status ('recognized'|'unknown')</text>
+            <text x="660" y="408" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    similarity · margin</text>
+            <text x="660" y="426" font-family="var(--font-mono)" font-size="10.5" fill="var(--muted)">    top2_sku · top2_sim · candidates</text>
+
+            <line x1="780" y1="244" x2="780" y2="272" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#er-arr)" />
+          </svg>
+        </div>
+        <figcaption class="figure-caption">
+          All mutations bump <code>gallery_meta.version</code> inside the same transaction so every Uvicorn
+          worker atomically refreshes its lock-free <code>GallerySnapshot</code>.
+        </figcaption>
+      </figure>
+
+      <h2 id="external-id">Stable External Product IDs &amp; Inline Editing</h2>
+      <p>
+        Legacy gallery folders use messy slugs such as <code>ifri_gazouz_1.25l</code> or
+        <code>coca_cola_zero_can</code>. Downstream ERPs, POS systems, and client mobile apps need
+        stable barcode/ERP identifiers that never break if a human renames a label.
+      </p>
+      <ul>
+        <li>The <code>skus</code> table stores <code>folder_slug</code> (immutable internal key), <code>packaging</code>, <code>external_id</code> (nullable/editable barcode or client code), and <code>display_name</code>.</li>
+        <li>Admins can edit <code>external_id</code> and <code>display_name</code> inline in the Catalog UI (<code>web/catalog.html</code> → <code>PATCH /api/catalog/sku/{packaging}/{sku_id}</code>) with zero file moves and zero GPU re-embedding.</li>
+        <li>Every <code>POST /api/analyze</code> response emits both <code>sku_id</code> and <code>external_id</code> (falling back cleanly to <code>sku_id</code> if not yet assigned).</li>
+      </ul>
+
+      <h2 id="storage-backends">Storage Backends: <code>local</code>, <code>s3</code> &amp; <code>cold-storage</code></h2>
+      <p>
+        Earlier versions wrote ~130 separate files to disk per scan (1 original photo + 1 rendered
+        annotated JPEG + 128 individual crop JPEGs) and deleted everything after 10 requests.
+        v2 switches to a strict <strong>1-file-per-scan</strong> policy managed by <code>storage.py</code>:
+      </p>
+      <ul>
+        <li><strong>Single original write:</strong> Only the untouched original shelf photo is uploaded to the configured storage backend. Bounding boxes live in <code>scan_detections</code> and the browser draws annotations on an HTML5 canvas.</li>
+        <li><strong>On-Demand Cropping:</strong> When an admin opens a scan review page, <code>GET /api/scans/{request_id}/crops/{det_id}</code> loads the original photo through a 6-image in-memory LRU cache (<code>OnDemandCropper</code>) and slices the exact padded JPEG crop on the fly—cutting per-scan storage I/O by &gt;90%.</li>
+      </ul>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th><code>STORAGE_BACKEND</code></th>
+              <th>Protocol / Target</th>
+              <th>Stored <code>image_key</code></th>
+              <th>Best For</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>local</code> <span class="badge badge-neutral">Default</span></td>
+              <td>Local filesystem under <code>STORAGE_LOCAL_DIR</code> (default <code>data/scans</code>)</td>
+              <td><code>scans/2026/12/13/&lt;req_id&gt;.jpg</code></td>
+              <td>Single VPS with optional <code>STORAGE_LOCAL_MAX_MB</code> &amp; retention pruning</td>
+            </tr>
+            <tr>
+              <td><code>s3</code></td>
+              <td>S3-compatible API via <code>boto3</code> (Cloudflare R2, AWS S3, MinIO)</td>
+              <td>Object key + presigned URLs for RunPod Serverless</td>
+              <td>Infinite durable archive, zero VPS disk pressure</td>
+            </tr>
+            <tr>
+              <td><code>cold-storage</code></td>
+              <td>Company archive server: <code>COLD_STORAGE_PROTOCOL=http|mount|s3|sftp</code></td>
+              <td>For <code>http</code>: full HTTPS photo URL returned by cold-storage <code>POST</code>/<code>PUT</code></td>
+              <td>Integrating directly with an existing internal company HTTPS photo server</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <details class="deep-dive">
+        <summary>How company <code>cold-storage</code> HTTPS protocol works in <code>storage.py</code></summary>
+        <div class="deep-dive-body">
+          <p>
+            When <code>STORAGE_BACKEND=cold-storage</code> and <code>COLD_STORAGE_PROTOCOL=http</code>:
+          </p>
+          <ol>
+            <li><strong>Upload:</strong> <code>ColdStorageHttpBackend.put_bytes()</code> sends a multipart <code>POST</code> to <code>{COLD_STORAGE_URL}{COLD_STORAGE_UPLOAD_PATH}</code> (or REST <code>PUT</code>) with <code>COLD_STORAGE_API_KEY</code> / Bearer <code>COLD_STORAGE_TOKEN</code>.</li>
+            <li><strong>URL capture:</strong> It parses the returned photo URL (auto-detecting JSON keys <code>url</code>, <code>photo_url</code>, <code>file_url</code>, or a custom <code>COLD_STORAGE_URL_FIELD</code>) and stores that URL directly in <code>scans.image_key</code>.</li>
+            <li><strong>Retrieve:</strong> <code>get_bytes(image_key)</code> fetches the stored HTTPS photo URL on demand whenever an admin views the scan or requests a crop.</li>
+          </ol>
+        </div>
+      </details>
+
+      <h2 id="migration">Idempotent Migration &amp; Pending Reconciliation</h2>
+      <p>
+        Upgrading a live deployment requires zero manual downtime:
+      </p>
+      <ul>
+        <li><strong>Automatic bootstrap:</strong> On startup, if <code>data/app.db</code> does not exist yet, <code>migrate_to_db.py</code> automatically imports all users from legacy <code>data/auth.db</code>, all SKU folders from <code>data/single_products/</code>, and all existing embeddings from <code>gallery/faiss.index</code> + <code>gallery/metadata.json</code>—while leaving legacy files untouched as backup.</li>
+        <li><strong>Resilient enrollment (<code>pending_embed</code>):</strong> When an admin reassigns a crop via <code>POST /api/save-crop</code> or uploads reference images in the Catalog UI, the VPS saves the file and attempts live embedding on RunPod. If RunPod is momentarily offline, the DB row is safely stored with <code>status='pending_embed'</code> instead of failing or corrupting the gallery. Running <code>POST /api/catalog/reconcile</code> embeds all pending rows once the GPU returns.</li>
+      </ul>
+
+      <nav class="pager" aria-label="Page navigation">
+        <a href="ml-pipeline.html">
+          <span class="pager-dir">← Previous</span>
+          <span class="pager-title">ML &amp; Counting Pipeline</span>
+        </a>
+        <a class="next" href="api-security.html">
+          <span class="pager-dir">Next →</span>
+          <span class="pager-title">API &amp; Security</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" id="docs-toc" aria-label="On this page"></aside>
+  </div>
+</body>
+</html>

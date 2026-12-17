@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Overview · AI Shelf Recognition Docs</title>
+  <meta name="description" content="Technical documentation for AI Shelf Recognition v2: split VPS + RunPod GPU retail shelf product detection and facing count engine." />
+  <link rel="stylesheet" href="assets/docs.css" />
+  <script src="assets/docs.js" defer></script>
+</head>
+<body>
+  <div id="docs-header"></div>
+
+  <div class="shell">
+    <nav class="sidebar" id="docs-sidebar" aria-label="Documentation navigation"></nav>
+
+    <main class="content">
+      <div class="breadcrumb">
+        <span>Docs</span>
+        <span>/</span>
+        <span>Overview</span>
+      </div>
+      <span class="page-eyebrow">Production Technical Reference · v2</span>
+      <h1>AI Shelf Recognition</h1>
+      <p class="lede">
+        Takes a retail shelf photograph as input and returns structured per-product facing counts,
+        bounding boxes, confidence scores, and quality flags in ~2.6&nbsp;seconds—without retraining
+        neural networks whenever new products enter the catalog.
+      </p>
+
+      <div class="metrics" aria-label="Live production metrics">
+        <div class="metric">
+          <span class="metric-value">2.61s</span>
+          <span class="metric-label">End-to-end latency</span>
+          <span class="metric-sub">128 items · down from 6.77s</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value">269</span>
+          <span class="metric-label">Catalog SKUs</span>
+          <span class="metric-sub">451 indexed 768-d vectors</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value">2-Stage</span>
+          <span class="metric-label">YOLO + DINOv3</span>
+          <span class="metric-sub">BF16 AMP · PyTorch SDPA</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value">0</span>
+          <span class="metric-label">PyTorch deps on VPS</span>
+          <span class="metric-sub">Split CPU VPS + RunPod GPU</span>
+        </div>
+      </div>
+
+      <figure class="figure">
+        <div class="figure-bar">
+          <span>FIG 01 · High-Level Vision Pipeline (Shelf Capture → SKU Facing Counts)</span>
+          <button type="button" class="zoom-btn">Expand</button>
+        </div>
+        <div class="figure-body media-pad">
+          <img src="assets/images/hero-vision-pipeline.jpg" alt="Retail shelf capture with emerald bounding boxes flowing through a neural encoder into structured SKU facing counts" loading="eager" />
+        </div>
+        <figcaption class="figure-caption">
+          One 4K phone photograph passes through class-agnostic localization (Stage 1) and fine-tuned
+          visual embedding lookup (Stage 2) to emit auditable counts per <code>(sku_id, packaging)</code>.
+        </figcaption>
+      </figure>
+
+      <h2 id="mental-model">How the System Works in 30 Seconds</h2>
+      <p>
+        Traditional multi-class object detectors break down in retail because catalogs change every
+        week: every new bottle flavor or packaging redesign would force collecting thousands of
+        annotated boxes and retraining the detector. This project decouples <strong>where products are</strong>
+        from <strong>which exact SKU they are</strong>:
+      </p>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Stage 1 · Locate every item</h3>
+          <p>
+            A 1-class YOLO detector fine-tuned on dense retail shelves (SKU-110K + store shelves)
+            finds every bottle, can, or carton regardless of brand. It outputs raw boxes (up to
+            <code>max_det=700</code>) without needing to know what product is inside.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Stage 2 · Identify via embeddings</h3>
+          <p>
+            Each cropped item is encoded into a 768-dim L2-normalized vector by a fine-tuned
+            <strong>DINOv3</strong> vision transformer (<code>runs/dinov3_sampler</code>) and scored against
+            k-means SKU prototypes in RAM. Enrolling a new product takes one reference photo and
+            zero retraining.
+          </p>
+        </div>
+      </div>
+
+      <div class="callout info">
+        <span class="callout-icon">KEY</span>
+        <div>
+          <p>
+            <strong>Canonical product identity is <code>(sku_id, packaging_type)</code></strong>,
+            backed by an editable <code>external_id</code> (barcode / ERP SKU code) in SQLite.
+            The same brand name under <code>bottle</code>, <code>can</code>, and <code>carton</code>
+            is tracked as distinct catalog entries so counts never merge across packaging formats.
+          </p>
+        </div>
+      </div>
+
+      <h2 id="explore">Explore by Module</h2>
+      <p>
+        This documentation is organized from high-level system design down to file-by-file code
+        internals and future contribution opportunities. Start anywhere or follow the reading order below.
+      </p>
+
+      <div class="grid-2">
+        <a class="nav-card" href="architecture.html">
+          <span class="nav-card-kicker">01 · Topology</span>
+          <span class="nav-card-title">System Architecture</span>
+          <span class="nav-card-desc">Split CPU VPS ↔ RunPod GPU topology, request lifecycle, lock-free multi-worker snapshots, and <code>local|pod|serverless</code> modes.</span>
+          <span class="nav-card-arrow">Read architecture →</span>
+        </a>
+        <a class="nav-card" href="ml-pipeline.html">
+          <span class="nav-card-kicker">02 · Computer Vision</span>
+          <span class="nav-card-title">ML &amp; Counting Pipeline</span>
+          <span class="nav-card-desc">YOLO detection, nested-box IoA deduplication, DINOv3 BF16/SDPA embedding, direct prototype scoring, and shelf-row size tie-breaking.</span>
+          <span class="nav-card-arrow">Inspect ML pipeline →</span>
+        </a>
+        <a class="nav-card" href="data-storage.html">
+          <span class="nav-card-kicker">03 · Persistence</span>
+          <span class="nav-card-title">Database &amp; Storage</span>
+          <span class="nav-card-desc">8-table SQLite WAL ER schema (<code>data/app.db</code>), editable <code>external_id</code>, <code>local|s3|cold-storage</code> backends, and on-demand cropping.</span>
+          <span class="nav-card-arrow">Explore data model →</span>
+        </a>
+        <a class="nav-card" href="api-security.html">
+          <span class="nav-card-kicker">04 · Integration</span>
+          <span class="nav-card-title">API &amp; Security</span>
+          <span class="nav-card-desc">Dual auth (Admin cookies vs scoped Bearer API keys), upload/bomb hardening, full <code>POST /api/analyze</code> JSON schema, and REST endpoints.</span>
+          <span class="nav-card-arrow">View API contract →</span>
+        </a>
+        <a class="nav-card" href="codebase.html">
+          <span class="nav-card-kicker">05 · Source Code</span>
+          <span class="nav-card-title">Codebase Map</span>
+          <span class="nav-card-desc">Interactive filterable directory of every Python module, frontend script, and test suite with key classes and import isolation rules.</span>
+          <span class="nav-card-arrow">Browse modules →</span>
+        </a>
+        <a class="nav-card" href="deployment.html">
+          <span class="nav-card-kicker">06 · Production Ops</span>
+          <span class="nav-card-title">Deploy &amp; Performance</span>
+          <span class="nav-card-desc">Real <code>perf.jsonl</code> waterfall (6.77s → 2.61s), complete <code>.env</code> reference, persistent SSH tunnel, and RunPod Serverless Docker guide.</span>
+          <span class="nav-card-arrow">Open ops guide →</span>
+        </a>
+      </div>
+
+      <a class="nav-card" href="contributing.html" style="margin-bottom:24px">
+        <span class="nav-card-kicker">07 · Evolution</span>
+        <span class="nav-card-title">Roadmap, Testing &amp; Where to Contribute</span>
+        <span class="nav-card-desc">How to run the 41-test suite locally, engineering invariants to preserve, and high-leverage areas to improve next (Apache-2.0 RT-DETR, far-aisle SAHI, OCR tie-breaker, active learning, Postgres).</span>
+        <span class="nav-card-arrow">See improvement roadmap →</span>
+      </a>
+
+      <h2 id="video-walkthrough">Visual Walkthrough Video</h2>
+      <p>
+        Drop a generated explainer clip at <code>docs/assets/videos/pipeline-walkthrough.mp4</code>
+        and this slot automatically upgrades to a native HTML5 player. Until the file is added, use
+        the ready-to-paste Google Veo / Flow prompt below to generate it.
+      </p>
+
+      <div class="video-slot">
+        <video controls playsinline preload="metadata" poster="assets/images/hero-vision-pipeline.jpg">
+          <source src="assets/videos/pipeline-walkthrough.mp4" type="video/mp4" />
+        </video>
+        <div class="video-fallback">
+          <div class="video-fallback-head">
+            <div>
+              <span class="badge badge-amber">Video Slot 01</span>
+              <span class="video-fallback-title" style="margin-left:8px">End-to-End Shelf-to-Counts Walkthrough</span>
+            </div>
+            <button type="button" class="copy-btn" data-copy-target="prompt" style="color:var(--ink);border-color:var(--line-strong)">Copy Veo prompt</button>
+          </div>
+          <p style="font-size:0.86rem;margin-bottom:6px">
+            Save the generated clip as <code>docs/assets/videos/pipeline-walkthrough.mp4</code> and reload this page.
+          </p>
+          <div class="video-prompt-box">Clean Swiss-editorial 2D technical motion graphic on a warm alabaster #FAFAF8 studio background, 16:9 4K, crisp Dieter Rams and Stripe engineering aesthetic, flat vector lighting with zero neon or dark cyberpunk tropes. Shot starts on a sharp retail beverage shelf photo framed in a thin slate card on the left. Thin emerald-teal #0F766E detection bounding boxes swiftly snap around individual bottles and cans row by row. Four neatly cropped bottle icons glide rightward into a minimalist geometric vision-transformer grid labeled "DINOv3", emitting tiny normalized teal vector bars. On the right, a clean white structured table smoothly increments integer facing count badges (12, 08, 06, 10) with green checkmarks and a crisp "2.6s" latency pill. Smooth eased transitions, 8 seconds, silent technical explainer pacing.</div>
+        </div>
+      </div>
+
+      <h2 id="reading-paths">Recommended Reading Paths</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Reader Profile</th>
+              <th>Start Here</th>
+              <th>Then Read</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Product / API Integrator</strong></td>
+              <td><a href="api-security.html#analyze-api">POST /api/analyze Contract</a></td>
+              <td><a href="api-security.html">Dual Auth &amp; API Keys</a> → <a href="data-storage.html#external-id">External Product IDs</a></td>
+            </tr>
+            <tr>
+              <td><strong>Backend / DevOps Engineer</strong></td>
+              <td><a href="architecture.html">System Architecture</a></td>
+              <td><a href="data-storage.html">SQLite &amp; Storage Backends</a> → <a href="deployment.html">Deploy &amp; Latency Tuning</a></td>
+            </tr>
+            <tr>
+              <td><strong>ML / Computer Vision Engineer</strong></td>
+              <td><a href="ml-pipeline.html">ML &amp; Counting Pipeline</a></td>
+              <td><a href="codebase.html">Codebase Map</a> → <a href="contributing.html#improvements">Accuracy &amp; Model Roadmap</a></td>
+            </tr>
+            <tr>
+              <td><strong>New Contributor</strong></td>
+              <td><a href="architecture.html">Architecture</a> → <a href="codebase.html">Codebase Map</a></td>
+              <td><a href="contributing.html">Local Dev, Tests &amp; Conventions</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <nav class="pager" aria-label="Page navigation">
+        <a class="next" href="architecture.html">
+          <span class="pager-dir">Next →</span>
+          <span class="pager-title">System Architecture</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" id="docs-toc" aria-label="On this page"></aside>
+  </div>
+</body>
+</html>

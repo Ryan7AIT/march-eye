@@ -8,7 +8,12 @@
   const PACKS = ["bottle", "can", "carton"];
   const HOT = 0.85;
   const WARM = 0.75;
-  const FLAG_LABEL = { empty: ["bad", "empty"], single: ["bad", "1 photo"], few: ["warn", "< 3 photos"] };
+  const FLAG_LABEL = {
+    unreviewed: ["info", "needs review"],
+    empty: ["bad", "empty"],
+    single: ["bad", "1 photo"],
+    few: ["warn", "< 3 photos"],
+  };
 
   const state = {
     skus: [],
@@ -67,20 +72,25 @@
     const visual = new Map(state.visualHits.map((h) => [keyOf(h), h.similarity]));
     let rows = state.skus.filter((row) => {
       if (state.pack !== "all" && row.packaging_type !== state.pack) return false;
+      if (state.coverage === "unreviewed" && row.metadata_reviewed) return false;
       if (state.coverage === "need" && row.n_images >= state.minGood) return false;
       if (state.coverage === "empty" && row.n_images !== 0) return false;
-      if (q && !row.sku_id.toLowerCase().includes(q) && !row.packaging_type.includes(q)) return false;
+      if (q) {
+        const hay = `${row.display_name || ""} ${row.external_id || ""} ${row.sku_id || ""} ${row.packaging_type || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
+    const nameOf = (r) => (r.display_name || r.sku_id || "").toLowerCase();
     rows = rows.slice().sort((a, b) => {
       if (visual.size && state.sort === "images_desc") {
         const sa = visual.get(keyOf(a)) ?? -1;
         const sb = visual.get(keyOf(b)) ?? -1;
         if (sb !== sa) return sb - sa;
       }
-      if (state.sort === "images_desc") return b.n_images - a.n_images || a.sku_id.localeCompare(b.sku_id);
-      if (state.sort === "images_asc") return a.n_images - b.n_images || a.sku_id.localeCompare(b.sku_id);
-      return a.sku_id.localeCompare(b.sku_id) || a.packaging_type.localeCompare(b.packaging_type);
+      if (state.sort === "images_desc") return b.n_images - a.n_images || nameOf(a).localeCompare(nameOf(b));
+      if (state.sort === "images_asc") return a.n_images - b.n_images || nameOf(a).localeCompare(nameOf(b));
+      return nameOf(a).localeCompare(nameOf(b)) || a.packaging_type.localeCompare(b.packaging_type);
     });
     return rows;
   }
@@ -138,14 +148,17 @@
         const thumb = row.thumb_url
           ? `<img src="${esc(row.thumb_url)}" alt="" />`
           : `<div class="thumb-empty">no photo</div>`;
+        const rowFlags = [...(row.flags || [])];
+        if (!row.metadata_reviewed) rowFlags.push("unreviewed");
         return `<button type="button" class="sku-card${active}" data-key="${esc(k)}">
           ${thumb}
           <div>
-            <div class="name">${esc(row.sku_id)}</div>
+            <div class="name">${esc(row.display_name || row.sku_id)}</div>
+            ${row.external_id ? `<div class="ext-badge">${esc(row.external_id)}</div>` : ""}
             <div class="meta">${esc(row.packaging_type)} · <span class="count ${countClass(row.n_images)}">${row.n_images}</span> photo${row.n_images === 1 ? "" : "s"}${
               sim != null ? ` · <span class="sim ${simClass(sim)}">${(sim * 100).toFixed(1)}%</span>` : ""
             }</div>
-            ${flagsHtml(row.flags)}
+            ${flagsHtml(rowFlags)}
           </div>
         </button>`;
       })
@@ -178,29 +191,43 @@
       .map(
         (n) => `<button type="button" class="neighbor" data-open="${esc(n.packaging_type)}/${esc(n.sku_id)}">
           ${n.image_url ? `<img src="${esc(n.image_url)}" alt="" />` : `<span></span>`}
-          <div><div class="sku">${esc(n.sku_id)}</div><div class="pack">${esc(n.packaging_type)}</div></div>
+          <div><div class="sku">${esc(n.display_name || n.sku_id)}</div><div class="pack">${esc(n.packaging_type)}${n.external_id ? ` · ${esc(n.external_id)}` : ""}</div></div>
           <strong class="${simClass(n.similarity)}">${(n.similarity * 100).toFixed(1)}%</strong>
         </button>`
       )
       .join("");
+    const detailFlags = [...(d.flags || [])];
+    if (!d.metadata_reviewed) detailFlags.push("unreviewed");
     body.innerHTML = `
       <div class="detail-head">
         <div>
           <h2 class="card-title">${esc(d.display_name || d.sku_id)}</h2>
-          <p class="card-sub">${esc(d.packaging_type)} · slug <code>${esc(d.sku_id)}</code>${d.external_id ? ` · API ID <code>${esc(d.external_id)}</code>` : ""} · ${d.n_images} photo${d.n_images === 1 ? "" : "s"} ${flagsHtml(d.flags)}</p>
+          <p class="card-sub">${esc(d.packaging_type)}${d.external_id ? ` · <span class="ext-badge">${esc(d.external_id)}</span>` : ""} · ${d.n_images} photo${d.n_images === 1 ? "" : "s"} ${flagsHtml(detailFlags)}</p>
+        </div>
+      </div>
+      <div class="identity-box">
+        <label>
+          Designation
+          <input id="edit-display-name" type="text" placeholder="Human-readable product designation" value="${esc(d.display_name || d.sku_id)}" />
+        </label>
+        <label>
+          External ID / barcode
+          <input id="edit-ext-id" type="text" placeholder="Stable ERP / barcode ID" value="${esc(d.external_id || "")}" style="font-family:Consolas,monospace" />
+        </label>
+        <div class="identity-box-row">
+          <span class="folder-hint">folder: ${esc(d.sku_id)}</span>
+          <button type="button" class="btn btn-primary btn-sm" id="identity-save">Save identity</button>
         </div>
       </div>
       <div class="detail-actions">
         ${canAddQuery ? `<button type="button" class="btn btn-primary btn-sm" id="add-query-btn">Add search photo to this SKU</button>` : ""}
-        <button type="button" class="btn btn-ghost btn-sm" id="rename-toggle">Edit / rename</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="rename-toggle">Move folder / packaging</button>
         <button type="button" class="btn btn-danger btn-sm" id="delete-sku-btn">Delete SKU</button>
       </div>
       <div id="rename-row" class="detail-rename hidden">
-        <input id="rename-ext-id" placeholder="External API ID / barcode" value="${esc(d.external_id || "")}" title="Stable external API ID / barcode" />
-        <input id="rename-display-name" placeholder="Display name" value="${esc(d.display_name || "")}" title="Human-readable product name" />
-        <input id="rename-id" value="${esc(d.sku_id)}" title="Folder slug" />
+        <input id="rename-id" value="${esc(d.sku_id)}" title="Internal folder slug" />
         <select id="rename-pack">${PACKS.map((p) => `<option value="${p}" ${p === d.packaging_type ? "selected" : ""}>${p}</option>`).join("")}</select>
-        <button type="button" class="btn btn-primary btn-sm" id="rename-save">Save</button>
+        <button type="button" class="btn btn-primary btn-sm" id="rename-save">Move</button>
       </div>
       <div class="photo-grid">${photos || `<p class="catalog-status">No photos yet. Drop some below.</p>`}</div>
       <div id="add-photos" class="add-photos" tabindex="0">Drop photos here, or click to add
@@ -231,7 +258,8 @@
         const img = h.image_url || h.thumb_url;
         return `<button type="button" class="visual-hit" data-open="${esc(h.packaging_type)}/${esc(h.sku_id)}">
           ${img ? `<img src="${esc(img)}" alt="" />` : ""}
-          <div class="sku">${esc(h.sku_id)}</div>
+          <div class="sku">${esc(h.display_name || h.sku_id)}</div>
+          ${h.external_id ? `<div class="ext-badge">${esc(h.external_id)}</div>` : ""}
           <div class="meta">${esc(h.packaging_type)} · ${h.n_images ?? "?"} photos</div>
           <div class="sim ${simClass(h.similarity)}">${(h.similarity * 100).toFixed(1)}%</div>
         </button>`;
@@ -317,7 +345,7 @@
     $("new-sku-modal").classList.toggle("hidden", !open);
     if (open) {
       $("new-sku-error").classList.add("hidden");
-      $("new-sku-id").focus();
+      ($("new-sku-display") || $("new-sku-id")).focus();
     }
   }
 
@@ -412,6 +440,27 @@
     }
     if (!state.detail) return;
     const { sku_id: skuId, packaging_type: packaging } = state.detail;
+    if (ev.target.id === "identity-save") {
+      try {
+        const result = await getJSON(
+          `/api/catalog/skus/${encodeURIComponent(packaging)}/${encodeURIComponent(skuId)}`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              external_id: $("edit-ext-id")?.value.trim() || null,
+              display_name: $("edit-display-name")?.value.trim() || null,
+            }),
+          }
+        );
+        await loadList(true);
+        await openSku(result.packaging_type, result.sku_id);
+        setStatus("detail-status", "Saved designation and external ID.");
+      } catch (err) {
+        setStatus("detail-status", err.message, true);
+      }
+      return;
+    }
     if (ev.target.id === "rename-toggle") {
       $("rename-row").classList.toggle("hidden");
       return;
@@ -426,8 +475,8 @@
             body: JSON.stringify({
               sku_id: $("rename-id").value,
               packaging_type: $("rename-pack").value,
-              external_id: $("rename-ext-id")?.value || null,
-              display_name: $("rename-display-name")?.value || null,
+              external_id: $("edit-ext-id")?.value.trim() || null,
+              display_name: $("edit-display-name")?.value.trim() || null,
             }),
           }
         );
@@ -529,6 +578,8 @@
     if (ev.target.id === "new-sku-modal") setModal(false);
   });
   $("new-sku-save").addEventListener("click", async () => {
+    const displayName = ($("new-sku-display")?.value || "").trim();
+    const externalId = ($("new-sku-ext")?.value || "").trim();
     const skuId = $("new-sku-id").value.trim();
     const packaging = $("new-sku-pack").value;
     const files = [...($("new-sku-files").files || [])];
@@ -536,11 +587,18 @@
       const created = await getJSON("/api/catalog/skus", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sku_id: skuId, packaging_type: packaging }),
+        body: JSON.stringify({
+          sku_id: skuId || null,
+          packaging_type: packaging,
+          display_name: displayName || null,
+          external_id: externalId || null,
+        }),
       });
       if (files.length) {
         await uploadFiles(created.packaging_type, created.sku_id, files);
       }
+      if ($("new-sku-display")) $("new-sku-display").value = "";
+      if ($("new-sku-ext")) $("new-sku-ext").value = "";
       $("new-sku-id").value = "";
       $("new-sku-files").value = "";
       setModal(false);

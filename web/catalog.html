@@ -30,10 +30,11 @@
 
     <section class="card toolbar-card">
       <div class="toolbar">
-        <input id="sku-search" class="catalog-search" type="search" placeholder="Search SKUs by name&hellip;" />
+        <input id="sku-search" class="catalog-search" type="search" placeholder="Search designation, external ID, or folder&hellip;" />
         <div id="pack-chips" class="chips"></div>
         <select id="coverage-filter" class="select">
           <option value="all">All SKUs</option>
+          <option value="unreviewed">Needs Designation / ID review</option>
           <option value="need">Needs more photos (&lt; 3)</option>
           <option value="empty">Empty folders</option>
         </select>
@@ -93,10 +94,14 @@
   <div id="new-sku-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="new-sku-title">
     <div class="modal-card">
       <h2 id="new-sku-title" class="card-title">Add a SKU</h2>
-      <p class="card-sub">Creates a folder under <code>data/single_products/{packaging}/{sku}</code>. You can add photos now or later.</p>
+      <p class="card-sub">Give the product a human-readable <strong>Designation</strong> and optional <strong>External ID</strong>. The internal folder slug is generated automatically if left blank.</p>
       <label class="field">
-        SKU id
-        <input id="new-sku-id" type="text" placeholder="ramy_125l_citron" autocomplete="off" />
+        Designation
+        <input id="new-sku-display" type="text" placeholder="Ramy Citron 1.25L" autocomplete="off" />
+      </label>
+      <label class="field">
+        External ID / barcode (optional)
+        <input id="new-sku-ext" type="text" placeholder="6130433001254" autocomplete="off" />
       </label>
       <label class="field">
         Packaging
@@ -105,6 +110,10 @@
           <option value="can">can</option>
           <option value="carton">carton</option>
         </select>
+      </label>
+      <label class="field">
+        Folder slug (optional system key)
+        <input id="new-sku-id" type="text" placeholder="auto-generated from designation" autocomplete="off" />
       </label>
       <label class="field">
         Photos (optional)

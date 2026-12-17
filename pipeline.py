@@ -1038,6 +1038,7 @@ class ShelfPipeline:
             )
             for key, g in snap.sku_catalog.items()
         }
+        by_sku_only = {g.sku_id: g for g in gallery.values()}
         recognized_total = 0
         unknown_total = 0
         low_margin_count = 0
@@ -1050,11 +1051,31 @@ class ShelfPipeline:
                     if det.get("similarity") is not None:
                         item.sim_sum += float(det["similarity"])
                     det["external_id"] = item.external_id
+                    det["display_name"] = item.display_name
                 recognized_total += 1
             else:
                 unknown_total += 1
+                if det.get("sku_id"):
+                    best_item = (
+                        gallery.get(_catalog_key(det["sku_id"], det["packaging"]))
+                        if det.get("packaging")
+                        else by_sku_only.get(det["sku_id"])
+                    )
+                    if best_item is not None:
+                        det["best_display_name"] = best_item.display_name
+                        det["best_external_id"] = best_item.external_id
                 if det.get("reason") == "low_margin":
                     low_margin_count += 1
+            ru = det.get("runner_up")
+            if isinstance(ru, dict) and ru.get("sku_id"):
+                ru_item = (
+                    gallery.get(_catalog_key(ru["sku_id"], ru["packaging"]))
+                    if ru.get("packaging")
+                    else by_sku_only.get(ru["sku_id"])
+                )
+                if ru_item is not None:
+                    ru["display_name"] = ru_item.display_name
+                    ru["external_id"] = ru_item.external_id
 
         gallery_rows = [
             {
@@ -1068,7 +1089,7 @@ class ShelfPipeline:
             }
             for g in sorted(
                 gallery.values(),
-                key=lambda g: (-g.count, g.sku_id, g.packaging_type),
+                key=lambda g: (-g.count, (g.display_name or g.sku_id).lower(), g.packaging_type),
             )
         ]
         nonzero_counts = [

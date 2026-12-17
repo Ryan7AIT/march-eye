@@ -113,14 +113,23 @@
       </div>
     </section>
 
-    <section class="card">
-      <h2 class="card-title">SKU list <span id="sku-count" class="pill"></span></h2>
-      <p class="card-sub">Click a row to see its gallery and eval images. Click a column header to sort.</p>
+    <section class="card" id="sku-manager-card">
+      <div class="card-title-row">
+        <h2 class="card-title">SKU Designations &amp; External IDs <span id="sku-count" class="pill"></span></h2>
+        <div class="csv-actions">
+          <a id="csv-export-btn" class="btn btn-ghost btn-sm" href="/api/catalog/metadata/export-csv" download="sku_metadata.csv">Export CSV</a>
+          <button id="csv-import-btn" class="btn btn-primary btn-sm" type="button">Import CSV</button>
+        </div>
+      </div>
+      <p class="card-sub">
+        Edit any SKU&rsquo;s <strong>Designation</strong> or <strong>External ID</strong> inline and press <kbd>Enter</kbd> or <strong>Save</strong> (changes apply live without touching folders or re-embedding). Click a row&rsquo;s photo count to inspect images.
+      </p>
       <div class="table-controls">
-        <input id="sku-search" class="catalog-search" type="search" placeholder="Search SKUs&hellip;" />
+        <input id="sku-search" class="catalog-search" type="search" placeholder="Search designation, external ID, or folder&hellip;" />
         <div id="pack-chips" class="chips"></div>
         <select id="flag-filter" class="select">
           <option value="all">All SKUs</option>
+          <option value="unreviewed">Needs Designation / ID review</option>
           <option value="single">Single image</option>
           <option value="few">Fewer than 3 images</option>
           <option value="no_eval">No eval crops</option>
@@ -131,23 +140,48 @@
           <option value="empty">Empty folder</option>
         </select>
       </div>
+      <p id="sku-save-status" class="dash-status hidden"></p>
       <div class="table-wrap">
         <table class="sku-table" id="sku-table">
           <thead>
             <tr>
-              <th data-sort="sku_id">SKU</th>
+              <th data-sort="display_name">Designation</th>
+              <th data-sort="external_id">External ID</th>
               <th data-sort="packaging_type">Packaging</th>
-              <th data-sort="n_images">Gallery images</th>
-              <th data-sort="n_eval">Eval crops</th>
+              <th data-sort="n_images">Gallery</th>
+              <th data-sort="n_eval">Eval</th>
               <th data-sort="nearest_sku">Nearest other SKU</th>
               <th data-sort="nearest_sim">Similarity</th>
               <th>Flags</th>
+              <th>Action</th>
             </tr>
           </thead>
           <tbody id="sku-body"></tbody>
         </table>
       </div>
     </section>
+
+    <div id="csv-modal" class="csv-modal hidden" role="dialog" aria-modal="true" aria-labelledby="csv-modal-title">
+      <div class="csv-modal-card">
+        <div class="card-title-row">
+          <h2 id="csv-modal-title" class="card-title">Bulk Import Designations &amp; External IDs (CSV)</h2>
+          <button id="csv-modal-close" class="btn btn-ghost btn-sm" type="button">&times;</button>
+        </div>
+        <p class="card-sub">
+          Export the CSV first, edit <code>external_id</code> and <code>display_name</code> in Excel or Google Sheets, then upload it here. A dry-run preview checks all rows for duplicate IDs before anything is written.
+        </p>
+        <div class="csv-upload-row">
+          <input id="csv-file-input" type="file" accept=".csv,text/csv" />
+          <button id="csv-preview-btn" class="btn btn-ghost btn-sm" type="button" disabled>Preview changes</button>
+        </div>
+        <p id="csv-status" class="dash-status hidden"></p>
+        <div id="csv-preview-body" class="csv-preview-body hidden"></div>
+        <div class="csv-modal-actions">
+          <button id="csv-cancel-btn" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+          <button id="csv-apply-btn" class="btn btn-primary btn-sm" type="button" disabled>Apply import</button>
+        </div>
+      </div>
+    </div>
 
     <section class="card">
       <h2 class="card-title">Data quality findings</h2>
