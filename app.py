@@ -115,8 +115,19 @@ async def lifespan(app: FastAPI):
     app.state.storage = storage
     app.state.cropper = cropper
 
-    if config.gpu_worker_url:
-        logger.info("Starting in remote GPU mode (worker=%s, storage=%s)...", config.gpu_worker_url, storage.backend_name)
+    env_gpu_backend = os.environ.get("GPU_BACKEND", "").strip().lower()
+    if env_gpu_backend == "serverless" or (not env_gpu_backend and not config.gpu_worker_url and os.environ.get("RUNPOD_ENDPOINT_ID", "").strip()):
+        logger.info(
+            "Starting in remote GPU mode (backend=serverless, endpoint=%s, storage=%s)...",
+            os.environ.get("RUNPOD_ENDPOINT_ID", "").strip(),
+            storage.backend_name,
+        )
+    elif env_gpu_backend == "pod" or config.gpu_worker_url:
+        logger.info(
+            "Starting in remote GPU mode (backend=pod, worker=%s, storage=%s)...",
+            config.gpu_worker_url,
+            storage.backend_name,
+        )
     else:
         logger.info("Loading local models (YOLO + DINOv3 + DB gallery, storage=%s)...", storage.backend_name)
 
@@ -124,9 +135,11 @@ async def lifespan(app: FastAPI):
     app.state.pipeline = pipeline
 
     if pipeline.mode == "remote":
+        remote_target = getattr(pipeline.remote_gpu, "base_url", None) or config.gpu_worker_url
         logger.info(
-            "Ready (remote GPU): worker=%s, gallery=%s (v%d), %d vectors, %d catalog products, storage=%s",
-            config.gpu_worker_url,
+            "Ready (remote GPU): backend=%s, target=%s, gallery=%s (v%d), %d vectors, %d catalog products, storage=%s",
+            pipeline.gpu_backend,
+            remote_target,
             pipeline.embedder_model_id,
             pipeline.gallery_version,
             pipeline.index.ntotal,

@@ -15,7 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements-gpu.txt /app/requirements-gpu.txt
-RUN pip install --no-cache-dir -r /app/requirements-gpu.txt "runpod>=1.7.0" "httpx>=0.27"
+RUN pip install --no-cache-dir -r /app/requirements-gpu.txt "runpod>=1.7.0" "httpx>=0.27" \
+    && python -c "import torch, transformers, ultralytics, cv2, runpod; assert transformers.is_torch_available(), f'transformers {transformers.__version__} rejected torch {torch.__version__}'"
 
 COPY gpu_worker.py /app/gpu_worker.py
 COPY rp_handler.py /app/rp_handler.py

@@ -11,12 +11,18 @@ from pathlib import Path
 
 
 def load_dotenv(path: Path | str | None = None, *, override: bool = False) -> bool:
-    env_file = Path(path or os.environ.get("SHELF_ENV_FILE", ".env"))
+    raw_path = path or os.environ.get("SHELF_ENV_FILE")
+    if raw_path:
+        env_file = Path(raw_path)
+    else:
+        cwd_env = Path(".env")
+        repo_env = Path(__file__).resolve().parent / ".env"
+        env_file = cwd_env if cwd_env.is_file() else repo_env
     if not env_file.is_file():
         return False
 
     try:
-        lines = env_file.read_text(encoding="utf-8").splitlines()
+        lines = env_file.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
         return False
 
