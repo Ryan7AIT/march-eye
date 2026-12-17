@@ -56,6 +56,7 @@ logger = logging.getLogger("shelf-app")
 ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp", "image/bmp"}
 
 WEB_DIR = Path("web")
+DOCS_DIR = Path("docs")
 GALLERY_MEDIA_ROOT = Path("data/single_products").resolve()
 
 pipeline: ShelfPipeline | None = None
@@ -156,7 +157,12 @@ async def lifespan(app: FastAPI):
     app.state.cropper = None
 
 
-app = FastAPI(title="Shelf Product Recognition", lifespan=lifespan)
+app = FastAPI(
+    title="Shelf Product Recognition",
+    lifespan=lifespan,
+    docs_url="/api/docs",
+    redoc_url="/api/redoc",
+)
 
 configure_auth(app)
 
@@ -562,4 +568,5 @@ async def gallery_media(path: str):
 
 
 app.mount("/results", StaticFiles(directory="tmp/web", check_dir=False), name="results")
+app.mount("/docs", StaticFiles(directory=DOCS_DIR, html=True, check_dir=False), name="docs")
 app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
