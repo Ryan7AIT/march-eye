@@ -39,6 +39,7 @@ from __future__ import annotations
 import base64
 import hmac
 import io
+import json
 import logging
 import os
 import threading
@@ -234,13 +235,19 @@ class GpuEngine:
             self.fast_preprocess,
             self.batch_size,
         )
-        self.processor = AutoImageProcessor.from_pretrained(self.embedder_model)
+        embed_path = Path(self.embedder_model)
+        if embed_path.is_dir() and not (embed_path / "config.json").is_file():
+            found = sorted(p.name for p in embed_path.iterdir())[:10]
+            raise FileNotFoundError(
+                f"Missing config.json in embedder dir {self.embedder_model} (found: {found})"
+            )
+        if self.embedder_model.startswith("/") and not embed_path.exists():
+            raise FileNotFoundError(f"Missing embedder directory: {self.embedder_model}")
+
+        self.processor, mean, std, self._rescale_factor = self._load_processor(AutoImageProcessor)
         self.embedder, self.attn_impl = self._load_embedder(AutoModel, requested_attn)
 
         # Cache exact processor normalization constants on GPU for fast tensor preprocessing (L2).
-        mean = list(getattr(self.processor, "image_mean", (0.485, 0.456, 0.406)))
-        std = list(getattr(self.processor, "image_std", (0.229, 0.224, 0.225)))
-        self._rescale_factor = float(getattr(self.processor, "rescale_factor", 1.0 / 255.0))
         self._mean_t = torch.tensor(mean, dtype=torch.float32, device=self.device).view(1, 3, 1, 1)
         self._std_t = torch.tensor(std, dtype=torch.float32, device=self.device).view(1, 3, 1, 1)
 
@@ -284,6 +291,42 @@ class GpuEngine:
             except Exception:
                 pass
         return 32
+
+    def _load_processor(self, auto_proc_cls):
+        """Load image processor across transformers 4.x/5.x (handles DINOv3ViTImageProcessor rename)."""
+        processor = None
+        try:
+            processor = auto_proc_cls.from_pretrained(self.embedder_model)
+        except ValueError as exc:
+            # Checkpoints saved by transformers 5.x store "DINOv3ViTImageProcessor", whereas
+            # transformers 4.56/4.57 only registers "DINOv3ViTImageProcessorFast".
+            try:
+                from transformers import DINOv3ViTImageProcessorFast
+
+                processor = DINOv3ViTImageProcessorFast.from_pretrained(self.embedder_model)
+                logger.info("Loaded DINOv3ViTImageProcessorFast fallback for %s", self.embedder_model)
+            except Exception:
+                if not self.fast_preprocess:
+                    raise exc
+                logger.warning(
+                    "AutoImageProcessor unavailable (%s); reading preprocessor_config.json directly for fast GPU preprocessing.",
+                    exc,
+                )
+
+        if processor is not None:
+            mean = list(getattr(processor, "image_mean", (0.485, 0.456, 0.406)))
+            std = list(getattr(processor, "image_std", (0.229, 0.224, 0.225)))
+            rescale = float(getattr(processor, "rescale_factor", 1.0 / 255.0))
+            return processor, mean, std, rescale
+
+        cfg_path = Path(self.embedder_model) / "preprocessor_config.json"
+        cfg: dict = {}
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        mean = list(cfg.get("image_mean", (0.485, 0.456, 0.406)))
+        std = list(cfg.get("image_std", (0.229, 0.224, 0.225)))
+        rescale = float(cfg.get("rescale_factor", 1.0 / 255.0))
+        return None, mean, std, rescale
 
     def _load_embedder(self, auto_model_cls, requested_attn: str):
         if requested_attn and requested_attn != "auto":
